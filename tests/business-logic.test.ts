@@ -21,6 +21,7 @@ import { syncEngine } from '@/db/syncEngine';
 import { canAccessPage, hasPermission } from '@/lib/permissions';
 import { setTestDeviceId } from '@/lib/ids';
 import { todayISO } from '@/lib/utils';
+import { stripUndefined } from '@/lib/firebase';
 
 describe("D'alli luxe — 10 Real Store Scenarios", () => {
   let owner: Actor;
@@ -443,5 +444,77 @@ describe("D'alli luxe — 10 Real Store Scenarios", () => {
     // After confirming receipt: stock becomes 7
     await receivePurchaseGoods(owner, purchase.id);
     expect((await db.productVariants.get(variants[0].id))?.quantity).toBe(7);
+  });
+
+  it('Firestore sanitization: strips nested undefined values and recovers stuck FAILED products • CREATE queue items', async () => {
+    const sampleDate = new Date('2026-12-28T00:00:00.000Z');
+    const cleaned = stripUndefined({
+      name: 'Silk Dress',
+      supplierId: undefined,
+      supplierName: undefined,
+      imageUrl: undefined,
+      price: 0,
+      note: '',
+      active: false,
+      optional: null,
+      created: sampleDate,
+      meta: { a: 1, b: undefined, nested: { keep: true, drop: undefined } },
+      items: [{ sku: 'DL-1', tag: undefined }, undefined, { sku: 'DL-2' }],
+    });
+
+    expect('supplierId' in cleaned).toBe(false);
+    expect('supplierName' in cleaned).toBe(false);
+    expect('imageUrl' in cleaned).toBe(false);
+    expect(cleaned.price).toBe(0);
+    expect(cleaned.note).toBe('');
+    expect(cleaned.active).toBe(false);
+    expect(cleaned.optional).toBeNull();
+    expect(cleaned.created).toBe(sampleDate);
+    expect('b' in cleaned.meta).toBe(false);
+    expect('drop' in cleaned.meta.nested).toBe(false);
+    expect(cleaned.items).toEqual([{ sku: 'DL-1' }, { sku: 'DL-2' }]);
+
+    // Simulate a stuck legacy FAILED products • CREATE item with undefined fields
+    await db.syncQueue.clear();
+    const stuckId = 'stuck-product-op-1';
+    await db.syncQueue.put({
+      id: stuckId,
+      collection: 'products',
+      docId: 'prod-stuck-1',
+      operation: 'CREATE',
+      payload: {
+        id: 'prod-stuck-1',
+        name: 'Test Abaya',
+        supplierId: undefined,
+        supplierName: undefined,
+        imageUrl: undefined,
+        nested: { x: 1, y: undefined },
+      },
+      createdAt: new Date().toISOString(),
+      deviceId: 'DEV-A',
+      employeeId: owner.id,
+      attempts: 1,
+      lastError: 'Function setDoc() called with invalid data. Unsupported field value: undefined',
+      status: 'FAILED',
+    });
+
+    const healed = await syncEngine.sanitizeQueuedItems();
+    expect(healed).toBe(1);
+    const healedItem = await db.syncQueue.get(stuckId);
+    expect(healedItem?.status).toBe('PENDING');
+    expect(healedItem?.lastError).toBeUndefined();
+    expect('supplierId' in (healedItem?.payload || {})).toBe(false);
+    expect('y' in ((healedItem?.payload?.nested as Record<string, unknown>) || {})).toBe(false);
+
+    const res = await syncEngine.syncPending(async (item) => {
+      // Ensure zero undefined keys anywhere in transmitted payload
+      expect('supplierId' in item.payload).toBe(false);
+      expect('imageUrl' in item.payload).toBe(false);
+      expect('y' in (item.payload.nested as Record<string, unknown>)).toBe(false);
+      return { ok: true };
+    });
+    expect(res.synced).toBe(1);
+    expect(res.failed).toBe(0);
+    expect((await syncEngine.getSnapshot()).badge).toBe('GREEN');
   });
 });

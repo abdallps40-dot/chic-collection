@@ -43,6 +43,7 @@ if (isFirebaseConfigured) {
       firestore = initializeFirestore(
         app,
         {
+          ignoreUndefinedProperties: true,
           localCache: persistentLocalCache({
             tabManager: persistentMultipleTabManager(),
           }),
@@ -56,6 +57,38 @@ if (isFirebaseConfigured) {
   } catch (err) {
     console.warn('Firebase initialization skipped:', err);
   }
+}
+
+/**
+ * Recursively removes all properties with value `undefined` from plain objects
+ * and arrays so Firestore setDoc/updateDoc/addDoc never throw on invalid fields.
+ * Preserves null, booleans, numbers (including 0), empty strings, Date, and
+ * Firestore special instances (Timestamp, FieldValue, GeoPoint, DocumentReference).
+ */
+export function stripUndefined<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value
+      .filter((item) => item !== undefined)
+      .map((item) => stripUndefined(item)) as unknown as T;
+  }
+
+  if (value !== null && typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    const isPlainObject = proto === Object.prototype || proto === null;
+    if (!isPlainObject) {
+      return value;
+    }
+
+    const clean: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry !== undefined) {
+        clean[key] = stripUndefined(entry);
+      }
+    }
+    return clean as T;
+  }
+
+  return value;
 }
 
 export { app, auth, firestore, storage, googleProvider, firebaseConfig };

@@ -168,31 +168,69 @@ export const SyncIndicator: React.FC<{ compact?: boolean }> = ({ compact = false
 
           {/* Pending Operations */}
           <div>
-            <h4 className="text-xs font-bold text-[var(--text-secondary)] mb-2">
-              {t.sync.pendingCount} ({pendingItems.length})
-            </h4>
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <h4 className="text-xs font-bold text-[var(--text-secondary)]">
+                {t.sync.pendingCount} ({pendingItems.length})
+              </h4>
+              {pendingItems.some((i) => i.status === 'FAILED') && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await syncEngine.clearFailedQueue();
+                    setPendingItems(await syncEngine.getPendingItems());
+                  }}
+                  className="text-[11px] font-semibold text-[#D94B4B] hover:underline cursor-pointer"
+                >
+                  {lang === 'ar' ? 'مسح العناصر الفاشلة' : 'Effacer les échecs'}
+                </button>
+              )}
+            </div>
             {pendingItems.length === 0 ? (
               <div className="flex items-center gap-2 text-xs text-[#27865B] bg-[#27865B]/8 rounded-xl p-3">
                 <CheckCircle2 className="w-4 h-4" />
                 {t.sync.GREEN}
               </div>
             ) : (
-              <div className="max-h-40 overflow-y-auto space-y-1.5">
+              <div className="max-h-48 overflow-y-auto space-y-1.5">
                 {pendingItems.slice(0, 20).map((item) => (
                   <div
                     key={item.id}
-                    className="flex items-center justify-between text-xs rounded-lg border border-[var(--border-color)] px-3 py-2"
+                    className="flex items-start justify-between gap-2 text-xs rounded-lg border border-[var(--border-color)] px-3 py-2"
                   >
-                    <div>
+                    <div className="min-w-0 flex-1">
                       <span className="font-semibold">{item.collection}</span>
                       <span className="mx-1.5 opacity-50">•</span>
                       <span className="opacity-75">{item.operation}</span>
                       {item.lastError && (
-                        <div className="text-[#D94B4B] text-[11px] mt-0.5">{item.lastError}</div>
+                        <div className="text-[#D94B4B] text-[11px] mt-0.5 break-words">{item.lastError}</div>
+                      )}
+                      {item.status === 'FAILED' && (
+                        <div className="flex items-center gap-2 mt-1.5">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await syncEngine.retryQueueItem(item.id);
+                              setPendingItems(await syncEngine.getPendingItems());
+                            }}
+                            className="text-[11px] font-semibold text-[#C6A46C] hover:underline cursor-pointer"
+                          >
+                            {t.common.retry}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await syncEngine.removeQueueItem(item.id);
+                              setPendingItems(await syncEngine.getPendingItems());
+                            }}
+                            className="text-[11px] font-semibold text-[#D94B4B] hover:underline cursor-pointer"
+                          >
+                            {t.common.delete}
+                          </button>
+                        </div>
                       )}
                     </div>
                     <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
                         item.status === 'FAILED'
                           ? 'bg-[#D94B4B]/15 text-[#D94B4B]'
                           : 'bg-[#D9822B]/15 text-[#B56515]'

@@ -10,7 +10,7 @@ import {
 } from 'firebase/firestore';
 import { ref, uploadString, getDownloadURL } from 'firebase/storage';
 import { db, getTable, type DomainTableName } from './schema';
-import { auth, firestore, isFirebaseConfigured, storage } from '@/lib/firebase';
+import { auth, firestore, isFirebaseConfigured, storage, stripUndefined } from '@/lib/firebase';
 import { generateId, getDeviceId } from '@/lib/ids';
 import type { SyncBadgeState, SyncConflict, SyncMeta, SyncQueueItem, UserRole } from '@/types';
 
@@ -75,14 +75,19 @@ class OfflineSyncEngine {
       }
 
       this.intervalHandle = setInterval(() => {
-        if (this.isOnline() && isFirebaseConfigured) {
+        if (this.isOnline() && isFirebaseConfigured && auth?.currentUser) {
           void this.syncPending();
         }
       }, 30_000);
     }
 
     void this.ensureMeta();
-    void this.emit();
+    void this.sanitizeQueuedItems().then(() => {
+      if (this.isOnline() && isFirebaseConfigured && auth?.currentUser) {
+        void this.syncPending();
+      }
+      void this.emit();
+    });
   }
 
   public stop(): void {
@@ -182,12 +187,13 @@ class OfflineSyncEngine {
     employeeId: string,
     baseVersion?: number
   ): Promise<SyncQueueItem> {
+    const cleanPayload = stripUndefined(payload);
     const item: SyncQueueItem = {
       id: generateId(),
       collection,
       docId,
       operation,
-      payload,
+      payload: cleanPayload,
       createdAt: new Date().toISOString(),
       deviceId: getDeviceId(),
       employeeId,
@@ -198,6 +204,49 @@ class OfflineSyncEngine {
     await db.syncQueue.put(item);
     await this.emit();
     return item;
+  }
+
+  private hasUndefined(value: unknown): boolean {
+    if (value === undefined) return true;
+    if (Array.isArray(value)) {
+      return value.some((item) => this.hasUndefined(item));
+    }
+    if (value !== null && typeof value === 'object') {
+      const proto = Object.getPrototypeOf(value);
+      if (proto === Object.prototype || proto === null) {
+        return Object.values(value as Record<string, unknown>).some((entry) =>
+          this.hasUndefined(entry)
+        );
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Sanitizes all existing PENDING/FAILED queue items in IndexedDB so items
+   * queued by older app versions (with explicit undefined fields) heal cleanly.
+   */
+  public async sanitizeQueuedItems(): Promise<number> {
+    const items = await db.syncQueue.where('status').anyOf(['PENDING', 'FAILED']).toArray();
+    let updated = 0;
+    for (const item of items) {
+      const hadUndefined = this.hasUndefined(item.payload);
+      const isUndefinedError = Boolean(item.lastError?.includes('Unsupported field value: undefined'));
+      if (hadUndefined || isUndefinedError) {
+        const cleaned = stripUndefined(item.payload);
+        const nextItem: SyncQueueItem = {
+          ...item,
+          payload: cleaned,
+          ...(isUndefinedError ? { status: 'PENDING' as const } : {}),
+        };
+        if (isUndefinedError) {
+          delete nextItem.lastError;
+        }
+        await db.syncQueue.put(nextItem);
+        updated += 1;
+      }
+    }
+    return updated;
   }
 
   /**
@@ -257,10 +306,15 @@ class OfflineSyncEngine {
         .anyOf(['PENDING', 'FAILED'])
         .sortBy('createdAt');
 
-      for (const item of pendingItems) {
+      for (const rawItem of pendingItems) {
         if (!this.isOnline()) break;
 
+        // Always sanitize queued payloads before retry so stuck legacy FAILED items recover automatically
+        const cleanPayload = stripUndefined(rawItem.payload);
+        const item: SyncQueueItem = { ...rawItem, payload: cleanPayload };
+
         await db.syncQueue.update(item.id, {
+          payload: cleanPayload,
           status: 'SYNCING',
           attempts: item.attempts + 1,
           lastAttemptAt: new Date().toISOString(),
@@ -335,6 +389,7 @@ class OfflineSyncEngine {
   private async pushToFirestore(item: SyncQueueItem): Promise<void> {
     if (!firestore) throw new Error('Cloud database not configured');
     const docRef = doc(firestore, item.collection, item.docId);
+    const cleanPayload = stripUndefined(item.payload);
 
     // Append-only collections use idempotent set-if-absent (never duplicate sales/movements!)
     if (APPEND_ONLY_COLLECTIONS.has(item.collection) && item.operation === 'CREATE') {
@@ -343,11 +398,14 @@ class OfflineSyncEngine {
         // Already synced previously — treat as idempotent success
         return;
       }
-      await setDoc(docRef, {
-        ...item.payload,
-        syncStatus: 'synced',
-        _syncOpId: item.id,
-      });
+      await setDoc(
+        docRef,
+        stripUndefined({
+          ...cleanPayload,
+          syncStatus: 'synced',
+          _syncOpId: item.id,
+        })
+      );
       return;
     }
 
@@ -356,9 +414,9 @@ class OfflineSyncEngine {
     if (item.collection === 'productVariants' && item.operation === 'UPDATE') {
       await runTransaction(firestore, async (tx) => {
         const snap = await tx.get(docRef);
-        const localPayload = item.payload as Record<string, any>;
+        const localPayload = cleanPayload as Record<string, any>;
         if (!snap.exists()) {
-          tx.set(docRef, { ...localPayload, syncStatus: 'synced' });
+          tx.set(docRef, stripUndefined({ ...localPayload, syncStatus: 'synced' }));
           return;
         }
         const remote = snap.data() as Record<string, any>;
@@ -381,11 +439,14 @@ class OfflineSyncEngine {
           throw new Error('CONFLICT_NEWER_REMOTE_VERSION');
         }
 
-        tx.set(docRef, {
-          ...localPayload,
-          version: remoteVersion + 1,
-          syncStatus: 'synced',
-        });
+        tx.set(
+          docRef,
+          stripUndefined({
+            ...localPayload,
+            version: remoteVersion + 1,
+            syncStatus: 'synced',
+          })
+        );
       });
       return;
     }
@@ -403,7 +464,7 @@ class OfflineSyncEngine {
             collection: item.collection,
             docId: item.docId,
             field: 'version',
-            localValue: item.payload,
+            localValue: cleanPayload,
             remoteValue: remote,
             detectedAt: new Date().toISOString(),
             resolved: false,
@@ -416,10 +477,10 @@ class OfflineSyncEngine {
 
     await setDoc(
       docRef,
-      {
-        ...item.payload,
+      stripUndefined({
+        ...cleanPayload,
         syncStatus: 'synced',
-      },
+      }),
       { merge: true }
     );
   }
@@ -554,6 +615,48 @@ class OfflineSyncEngine {
     }
 
     return pulled;
+  }
+
+  public async retryQueueItem(id: string): Promise<void> {
+    const item = await db.syncQueue.get(id);
+    if (!item) return;
+    const nextItem: SyncQueueItem = {
+      ...item,
+      payload: stripUndefined(item.payload),
+      status: 'PENDING',
+    };
+    delete nextItem.lastError;
+    await db.syncQueue.put(nextItem);
+    await this.emit();
+    await this.syncPending();
+  }
+
+  public async removeQueueItem(id: string): Promise<void> {
+    const item = await db.syncQueue.get(id);
+    await db.syncQueue.delete(id);
+    if (item) {
+      const table = getTable(item.collection as DomainTableName);
+      const localDoc = await table.get(item.docId);
+      if (localDoc && localDoc.syncStatus === 'error') {
+        await table.update(item.docId, { syncStatus: 'synced' });
+      }
+    }
+    await this.emit();
+  }
+
+  public async clearFailedQueue(): Promise<void> {
+    const failed = await db.syncQueue.where('status').equals('FAILED').toArray();
+    for (const item of failed) {
+      await db.syncQueue.delete(item.id);
+      const table = getTable(item.collection as DomainTableName);
+      const localDoc = await table.get(item.docId);
+      if (localDoc && localDoc.syncStatus === 'error') {
+        await table.update(item.docId, { syncStatus: 'synced' });
+      }
+    }
+    const meta = await this.ensureMeta();
+    await db.syncMeta.put({ ...meta, lastError: null });
+    await this.emit();
   }
 
   public async clearSyncedQueue(): Promise<void> {
