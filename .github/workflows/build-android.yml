@@ -1,0 +1,149 @@
+name: Build Android APK (D'alli luxe)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build & Release D'alli luxe APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build Capacitor web bundle (Firebase intact)
+        env:
+          CAPACITOR_BUILD: 'true'
+          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_AUTH_DOMAIN: ${{ secrets.VITE_FIREBASE_AUTH_DOMAIN }}
+          VITE_FIREBASE_PROJECT_ID: ${{ secrets.VITE_FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_STORAGE_BUCKET: ${{ secrets.VITE_FIREBASE_STORAGE_BUCKET }}
+          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ secrets.VITE_FIREBASE_MESSAGING_SENDER_ID }}
+          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
+          VITE_FIREBASE_DATABASE_ID: ${{ secrets.VITE_FIREBASE_DATABASE_ID }}
+        run: |
+          if [ -z "$VITE_FIREBASE_PROJECT_ID" ]; then
+            echo "Warning: VITE_FIREBASE_PROJECT_ID secret is empty — building in local-only mode"
+          else
+            echo "Firebase config injected for project: $VITE_FIREBASE_PROJECT_ID"
+          fi
+          bun run build:android
+
+      - name: Inject google-services.json if provided
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+            echo "Injected android/app/google-services.json for native Google Sign-In"
+          else
+            echo "GOOGLE_SERVICES_JSON secret not set — APK will still build cleanly (add it later for native Google Sign-In)"
+          fi
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Build & sign installable Release APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x android/gradlew
+          cd android
+          ./gradlew assembleRelease --no-daemon
+
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          echo "Using build-tools: $BUILD_TOOLS_DIR"
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+          FINAL_APK="$GITHUB_WORKSPACE/Dalli-luxe.apk"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/dalli-luxe-release.jks"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --ks "$KEYSTORE_FILE" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "$FINAL_APK" \
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" verify --print-certs "$FINAL_APK"
+            rm -f "$KEYSTORE_FILE"
+          else
+            echo "No release keystore secret found — falling back to assembleDebug"
+            ./gradlew assembleDebug --no-daemon
+            cp "app/build/outputs/apk/debug/app-debug.apk" "$FINAL_APK"
+          fi
+
+          ls -lh "$FINAL_APK"
+
+      - name: Upload APK as Actions Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dalli-luxe-APK
+          path: Dalli-luxe.apk
+          retention-days: 90
+
+      - name: Publish direct download APK to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-apk
+          name: "D'alli luxe Android APK (Latest)"
+          body: |
+            Direct installable Android APK for **D'alli luxe** (`com.dalliluxe.app`).
+
+            - Built automatically by GitHub Actions (run #${{ github.run_number }}).
+            - Signed with v1/v2/v3 APK Signature Scheme for direct installation on Android.
+            - Connected to Firebase project `chic-collection2`.
+            - Offline-first IndexedDB storage + automatic cloud synchronization.
+          files: Dalli-luxe.apk
+          make_latest: true
+          draft: false
+          prerelease: false

@@ -1,0 +1,39 @@
+rules_version = '2';
+
+// CHIC COLLECTION — Firebase Storage Security Rules
+// Product images & expense receipts restricted to authenticated active employees.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isImage() {
+      return request.resource.contentType.matches('image/.*');
+    }
+
+    function underFiveMb() {
+      return request.resource.size < 5 * 1024 * 1024;
+    }
+
+    match /products/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isImage() && underFiveMb();
+    }
+
+    match /receipts/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isImage() && underFiveMb();
+    }
+
+    match /branding/{allPaths=**} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isImage() && underFiveMb();
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

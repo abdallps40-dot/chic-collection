@@ -1,0 +1,447 @@
+import 'fake-indexeddb/auto';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { db } from '@/db/schema';
+import {
+  clearAllLocalData,
+  completeSale,
+  computeFinancialSummary,
+  createExpense,
+  createOrUpdateEmployee,
+  createPurchase,
+  initializeOwnerAccount,
+  processSaleReturn,
+  receivePurchaseGoods,
+  recordCustomerPayment,
+  saveCustomer,
+  saveProductWithVariants,
+  saveSupplier,
+  type Actor,
+} from '@/db/operations';
+import { syncEngine } from '@/db/syncEngine';
+import { canAccessPage, hasPermission } from '@/lib/permissions';
+import { setTestDeviceId } from '@/lib/ids';
+import { todayISO } from '@/lib/utils';
+
+describe("D'alli luxe — 10 Real Store Scenarios", () => {
+  let owner: Actor;
+  let cashier: Actor;
+
+  beforeEach(async () => {
+    await clearAllLocalData();
+    syncEngine.setSimulatedOffline(false);
+    setTestDeviceId('DEV-A');
+
+    const { employee } = await initializeOwnerAccount({
+      storeName: "D'alli luxe",
+      ownerName: 'أمينة بن علي',
+      email: 'owner@dalliluxe.dz',
+      phone: '0550123456',
+    });
+    owner = { id: employee.id, name: employee.name, role: 'OWNER', maxDiscountPct: 100 };
+
+    const cashierEmp = await createOrUpdateEmployee(owner, {
+      name: 'ياسمين قاسمي',
+      email: 'cashier@chic-collection.dz',
+      phone: '0770345678',
+      role: 'CASHIER',
+      active: true,
+      maxDiscountPct: 10,
+    });
+    cashier = { id: cashierEmp.id, name: cashierEmp.name, role: 'CASHIER', maxDiscountPct: 10 };
+  });
+
+  it('Scenarios 1, 2 & 3: Creates a dress with colors/sizes, sells 2 black M dresses, and decrements ONLY that variant', async () => {
+    const { product, variants } = await saveProductWithVariants(owner, {
+      name: "Women's Dress",
+      code: 'DRS-100',
+      categoryId: 'cat-dresses',
+      categoryName: 'فساتين',
+      purchasePrice: 4000,
+      sellingPrice: 8000,
+      description: 'Evening dress',
+      variants: [
+        { color: 'Black', colorHex: '#171717', size: 'S', quantity: 3 },
+        { color: 'Black', colorHex: '#171717', size: 'M', quantity: 5 },
+        { color: 'Black', colorHex: '#171717', size: 'L', quantity: 2 },
+        { color: 'Beige', colorHex: '#D8C8B4', size: 'S', quantity: 4 },
+        { color: 'Beige', colorHex: '#D8C8B4', size: 'M', quantity: 2 },
+      ],
+    });
+
+    const blackM = variants.find((v) => v.color === 'Black' && v.size === 'M')!;
+    const blackS = variants.find((v) => v.color === 'Black' && v.size === 'S')!;
+    const beigeM = variants.find((v) => v.color === 'Beige' && v.size === 'M')!;
+
+    expect(variants).toHaveLength(5);
+
+    const { sale } = await completeSale(cashier, {
+      cart: [
+        {
+          variantId: blackM.id,
+          productId: product.id,
+          productName: product.name,
+          sku: blackM.sku,
+          size: 'M',
+          color: 'Black',
+          colorHex: '#171717',
+          availableStock: blackM.quantity,
+          unitPurchasePrice: 4000,
+          unitSellingPrice: 8000,
+          quantity: 2,
+        },
+      ],
+      payments: [{ method: 'CASH', amount: 16000 }],
+    });
+
+    expect(sale.total).toBe(16000);
+    expect(sale.costOfGoodsSold).toBe(8000);
+    expect(sale.grossProfit).toBe(8000);
+    expect(sale.employeeId).toBe(cashier.id);
+
+    // Only Black M decreases from 5 -> 3
+    expect((await db.productVariants.get(blackM.id))?.quantity).toBe(3);
+    expect((await db.productVariants.get(blackS.id))?.quantity).toBe(3);
+    expect((await db.productVariants.get(beigeM.id))?.quantity).toBe(2);
+
+    // Stock movement ledger recorded
+    const movements = await db.stockMovements.where('variantId').equals(blackM.id).toArray();
+    expect(movements.some((m) => m.type === 'SALE' && m.quantityDelta === -2)).toBe(true);
+  });
+
+  it('Scenario 4: Registers a partial payment and tracks remaining customer debt', async () => {
+    const { product, variants } = await saveProductWithVariants(owner, {
+      name: 'Silk Abaya',
+      code: 'ABY-200',
+      categoryId: 'cat-abayas',
+      categoryName: 'عبايات',
+      purchasePrice: 3000,
+      sellingPrice: 7000,
+      description: '',
+      variants: [{ color: 'Beige', colorHex: '#D8C8B4', size: 'M', quantity: 4 }],
+    });
+
+    const customer = await saveCustomer(cashier, {
+      name: 'نادية',
+      phone: '0552112233',
+      address: 'Algiers',
+      notes: '',
+    });
+
+    const { sale } = await completeSale(cashier, {
+      cart: [
+        {
+          variantId: variants[0].id,
+          productId: product.id,
+          productName: product.name,
+          sku: variants[0].sku,
+          size: 'M',
+          color: 'Beige',
+          colorHex: '#D8C8B4',
+          availableStock: 4,
+          unitPurchasePrice: 3000,
+          unitSellingPrice: 7000,
+          quantity: 1,
+        },
+      ],
+      customerId: customer.id,
+      customerName: customer.name,
+      payments: [{ method: 'CASH', amount: 3000 }],
+    });
+
+    expect(sale.status).toBe('PARTIAL');
+    expect(sale.paidAmount).toBe(3000);
+    expect(sale.remainingAmount).toBe(4000);
+    expect((await db.customers.get(customer.id))?.totalDebt).toBe(4000);
+
+    // Collect 2500 DZD later
+    await recordCustomerPayment(cashier, {
+      customerId: customer.id,
+      saleId: sale.id,
+      amount: 2500,
+      method: 'CASH',
+    });
+
+    expect((await db.customers.get(customer.id))?.totalDebt).toBe(1500);
+    expect((await db.sales.get(sale.id))?.remainingAmount).toBe(1500);
+  });
+
+  it('Scenarios 5 & 6: Completes a sale offline (ORANGE) then reconnects and auto-syncs idempotently (GREEN)', async () => {
+    const { product, variants } = await saveProductWithVariants(owner, {
+      name: 'Blazer Set',
+      code: 'SET-300',
+      categoryId: 'cat-sets',
+      categoryName: 'أطقم',
+      purchasePrice: 5000,
+      sellingPrice: 9500,
+      description: '',
+      variants: [{ color: 'Black', colorHex: '#171717', size: 'L', quantity: 5 }],
+    });
+
+    // Disconnect internet
+    syncEngine.setSimulatedOffline(true);
+    const offlineSnap = await syncEngine.getSnapshot();
+    expect(offlineSnap.isOnline).toBe(false);
+    expect(offlineSnap.badge).toBe('ORANGE');
+
+    const { sale } = await completeSale(cashier, {
+      cart: [
+        {
+          variantId: variants[0].id,
+          productId: product.id,
+          productName: product.name,
+          sku: variants[0].sku,
+          size: 'L',
+          color: 'Black',
+          colorHex: '#171717',
+          availableStock: 5,
+          unitPurchasePrice: 5000,
+          unitSellingPrice: 9500,
+          quantity: 1,
+        },
+      ],
+      payments: [{ method: 'CASH', amount: 9500 }],
+    });
+
+    expect(sale.madeOffline).toBe(true);
+    expect(sale.syncStatus).toBe('pending');
+    expect((await syncEngine.getSnapshot()).pendingCount).toBeGreaterThan(0);
+
+    // Reconnect and sync via idempotent remote transport
+    const seenIds = new Set<string>();
+    syncEngine.setSimulatedOffline(false);
+    const result = await syncEngine.syncPending(async (item) => {
+      // Simulate duplicate prevention on server
+      if (seenIds.has(item.id)) return { ok: true };
+      seenIds.add(item.id);
+      return { ok: true };
+    });
+
+    expect(result.synced).toBeGreaterThan(0);
+    expect(result.failed).toBe(0);
+    expect((await db.sales.get(sale.id))?.syncStatus).toBe('synced');
+    const reconnectedSnap = await syncEngine.getSnapshot();
+    expect(reconnectedSnap.badge).toBe('GREEN');
+    expect(reconnectedSnap.pendingCount).toBe(0);
+  });
+
+  it('Scenario 7: Independent offline sales from two employees/devices merge safely without collisions', async () => {
+    const { product, variants } = await saveProductWithVariants(owner, {
+      name: 'Cotton Shirt',
+      code: 'SHT-010',
+      categoryId: 'cat-shirts',
+      categoryName: 'قمصان',
+      purchasePrice: 1500,
+      sellingPrice: 3500,
+      description: '',
+      variants: [{ color: 'White', colorHex: '#FAF8F5', size: 'M', quantity: 10 }],
+    });
+
+    syncEngine.setSimulatedOffline(true);
+
+    setTestDeviceId('DEV-1');
+    const s1 = await completeSale(cashier, {
+      cart: [
+        {
+          variantId: variants[0].id,
+          productId: product.id,
+          productName: product.name,
+          sku: variants[0].sku,
+          size: 'M',
+          color: 'White',
+          colorHex: '#FAF8F5',
+          availableStock: 10,
+          unitPurchasePrice: 1500,
+          unitSellingPrice: 3500,
+          quantity: 1,
+        },
+      ],
+      payments: [{ method: 'CASH', amount: 3500 }],
+    });
+
+    setTestDeviceId('DEV-2');
+    const s2 = await completeSale(owner, {
+      cart: [
+        {
+          variantId: variants[0].id,
+          productId: product.id,
+          productName: product.name,
+          sku: variants[0].sku,
+          size: 'M',
+          color: 'White',
+          colorHex: '#FAF8F5',
+          availableStock: 9,
+          unitPurchasePrice: 1500,
+          unitSellingPrice: 3500,
+          quantity: 2,
+        },
+      ],
+      payments: [{ method: 'CASH', amount: 7000 }],
+    });
+
+    expect(s1.sale.id).not.toBe(s2.sale.id);
+    expect(s1.sale.invoiceNumber).not.toBe(s2.sale.invoiceNumber);
+    expect(s1.sale.employeeId).toBe(cashier.id);
+    expect(s2.sale.employeeId).toBe(owner.id);
+    expect((await db.productVariants.get(variants[0].id))?.quantity).toBe(7);
+
+    // Sync detects both independent sales
+    const syncedSales: string[] = [];
+    syncEngine.setSimulatedOffline(false);
+    await syncEngine.syncPending(async (item) => {
+      if (item.collection === 'sales') syncedSales.push(item.docId);
+      return { ok: true };
+    });
+    expect(syncedSales).toContain(s1.sale.id);
+    expect(syncedSales).toContain(s2.sale.id);
+  });
+
+  it('Scenario 8: Cashier is strictly blocked from owner-only financial reports, expenses, settings, and audit logs', async () => {
+    expect(canAccessPage('CASHIER', 'reports')).toBe(false);
+    expect(canAccessPage('CASHIER', 'expenses')).toBe(false);
+    expect(canAccessPage('CASHIER', 'settings')).toBe(false);
+    expect(canAccessPage('CASHIER', 'audit')).toBe(false);
+    expect(hasPermission('CASHIER', 'dashboard:view_full_financials')).toBe(false);
+    expect(hasPermission('CASHIER', 'products:view_cost')).toBe(false);
+
+    // Backend operation guard also rejects cashier expense creation
+    await expect(
+      createExpense(cashier, {
+        description: 'Unauthorized',
+        amount: 1000,
+        category: 'OTHER',
+        date: todayISO(),
+        paymentMethod: 'CASH',
+      })
+    ).rejects.toThrow('UNAUTHORIZED');
+
+    // Owner has full access
+    expect(canAccessPage('OWNER', 'reports')).toBe(true);
+    expect(canAccessPage('OWNER', 'expenses')).toBe(true);
+    expect(hasPermission('OWNER', 'products:view_cost')).toBe(true);
+  });
+
+  it('Scenarios 9 & 10: Expense & return accurately update revenue, COGS, gross profit, net operating result, and stock', async () => {
+    const { product, variants } = await saveProductWithVariants(owner, {
+      name: 'Trench Coat',
+      code: 'COT-500',
+      categoryId: 'cat-coats',
+      categoryName: 'معاطف',
+      purchasePrice: 6000,
+      sellingPrice: 11000,
+      description: '',
+      variants: [{ color: 'Beige', colorHex: '#D8C8B4', size: 'M', quantity: 5 }],
+    });
+
+    const { sale, items } = await completeSale(owner, {
+      cart: [
+        {
+          variantId: variants[0].id,
+          productId: product.id,
+          productName: product.name,
+          sku: variants[0].sku,
+          size: 'M',
+          color: 'Beige',
+          colorHex: '#D8C8B4',
+          availableStock: 5,
+          unitPurchasePrice: 6000,
+          unitSellingPrice: 11000,
+          quantity: 2,
+        },
+      ],
+      payments: [{ method: 'CASH', amount: 22000 }],
+    });
+
+    // Register expense of 3000 DZD
+    await createExpense(owner, {
+      description: 'Transport',
+      amount: 3000,
+      category: 'TRANSPORT',
+      date: todayISO(),
+      paymentMethod: 'CASH',
+    });
+
+    const beforeReturn = await computeFinancialSummary(todayISO(), todayISO());
+    expect(beforeReturn.totalRevenue).toBe(22000);
+    expect(beforeReturn.costOfGoodsSold).toBe(12000);
+    expect(beforeReturn.grossProfit).toBe(10000);
+    expect(beforeReturn.operatingExpenses).toBe(3000);
+    expect(beforeReturn.netOperatingResult).toBe(7000);
+    expect((await db.productVariants.get(variants[0].id))?.quantity).toBe(3);
+
+    // Return 1 coat and restock it
+    const ret = await processSaleReturn(owner, {
+      saleId: sale.id,
+      items: [{ saleItemId: items[0].id, quantity: 1, restock: true }],
+      refundMethod: 'CASH',
+      reason: 'Size exchange',
+    });
+    expect(ret.refundAmount).toBe(11000);
+    expect(ret.costReversal).toBe(6000);
+
+    // Original sale preserved immutably with PARTIAL_RETURN status
+    const updatedSale = await db.sales.get(sale.id);
+    expect(updatedSale?.status).toBe('PARTIAL_RETURN');
+    expect(updatedSale?.returnedAmount).toBe(11000);
+
+    // Variant stock restored 3 -> 4
+    expect((await db.productVariants.get(variants[0].id))?.quantity).toBe(4);
+
+    // Updated financial summary after return
+    const afterReturn = await computeFinancialSummary(todayISO(), todayISO());
+    expect(afterReturn.totalRevenue).toBe(11000);
+    expect(afterReturn.costOfGoodsSold).toBe(6000);
+    expect(afterReturn.grossProfit).toBe(5000);
+    expect(afterReturn.operatingExpenses).toBe(3000);
+    expect(afterReturn.netOperatingResult).toBe(2000);
+    expect(afterReturn.cashReceived).toBe(11000);
+  });
+
+  it('Purchase Order rule: stock increases ONLY after goods receipt is confirmed', async () => {
+    const supplier = await saveSupplier(owner, {
+      name: 'Maison Alger',
+      phone: '0551001122',
+      address: 'Algiers',
+      notes: '',
+    });
+    const { product, variants } = await saveProductWithVariants(owner, {
+      name: 'Evening Gown',
+      code: 'GWN-01',
+      categoryId: 'cat-dresses',
+      categoryName: 'فساتين',
+      purchasePrice: 5000,
+      sellingPrice: 10000,
+      description: '',
+      supplierId: supplier.id,
+      supplierName: supplier.name,
+      variants: [{ color: 'Black', colorHex: '#171717', size: 'S', quantity: 2 }],
+    });
+
+    const { purchase } = await createPurchase(owner, {
+      supplierId: supplier.id,
+      items: [
+        {
+          productId: product.id,
+          productName: product.name,
+          variantId: variants[0].id,
+          sku: variants[0].sku,
+          size: 'S',
+          color: 'Black',
+          quantity: 5,
+          unitCost: 5200,
+        },
+      ],
+      paidAmount: 10000,
+      paymentMethod: 'CASH',
+      notes: 'Restock order',
+      receiveImmediately: false,
+    });
+
+    // Before goods received: stock MUST still be 2!
+    expect((await db.productVariants.get(variants[0].id))?.quantity).toBe(2);
+    expect((await db.suppliers.get(supplier.id))?.totalDebt).toBe(16000);
+
+    // After confirming receipt: stock becomes 7
+    await receivePurchaseGoods(owner, purchase.id);
+    expect((await db.productVariants.get(variants[0].id))?.quantity).toBe(7);
+  });
+});

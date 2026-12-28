@@ -1,0 +1,246 @@
+rules_version = '2';
+
+// CHIC COLLECTION — Cloud Firestore Security Rules
+// Strict RBAC backend enforcement for OWNER, MANAGER, and CASHIER roles.
+// All financial and inventory records are immutable; corrections use reversal entries.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ─── Helper Functions ────────────────────────────────────────────────
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function employeePath() {
+      return /databases/$(database)/documents/employees/$(request.auth.uid);
+    }
+
+    function hasEmployeeDoc() {
+      return isSignedIn() && exists(employeePath());
+    }
+
+    function employeeData() {
+      return get(employeePath()).data;
+    }
+
+    function isActiveEmployee() {
+      return hasEmployeeDoc() && employeeData().active == true;
+    }
+
+    function hasRole(role) {
+      return isActiveEmployee() && employeeData().role == role;
+    }
+
+    function isOwner() {
+      return hasRole('OWNER');
+    }
+
+    function isManagerOrOwner() {
+      return isActiveEmployee() && (employeeData().role == 'OWNER' || employeeData().role == 'MANAGER');
+    }
+
+    function validNonNegativeNumber(value) {
+      return (value is int || value is float) && value >= 0;
+    }
+
+    function isActorSelf(data) {
+      return data.employeeId == request.auth.uid || data.userId == request.auth.uid;
+    }
+
+    function isValidString(value, minLen, maxLen) {
+      return value is string && value.size() >= minLen && value.size() <= maxLen;
+    }
+
+    // ─── Users & Employees ───────────────────────────────────────────────
+    match /users/{userId} {
+      allow read: if isOwner() || (isSignedIn() && request.auth.uid == userId);
+      allow create: if isSignedIn()
+        && request.auth.uid == userId
+        && request.resource.data.id == userId;
+      allow update: if (isSignedIn() && request.auth.uid == userId
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.active == resource.data.active)
+        || isOwner();
+      allow delete: if false;
+    }
+
+    match /employees/{empId} {
+      allow read: if isActiveEmployee() || (isSignedIn() && request.auth.uid == empId);
+      allow create: if isOwner()
+        && request.resource.data.role in ['OWNER', 'MANAGER', 'CASHIER']
+        && isValidString(request.resource.data.name, 1, 120);
+      allow update: if isOwner()
+        && request.resource.data.role in ['OWNER', 'MANAGER', 'CASHIER'];
+      allow delete: if false; // Use active = false (deactivation) to preserve audit trail.
+    }
+
+    // ─── Categories ──────────────────────────────────────────────────────
+    match /categories/{categoryId} {
+      allow read: if isActiveEmployee();
+      allow create, update: if isManagerOrOwner()
+        && isValidString(request.resource.data.nameAr, 1, 100);
+      allow delete: if isOwner();
+    }
+
+    // ─── Products & Variants ─────────────────────────────────────────────
+    match /products/{productId} {
+      allow read: if isActiveEmployee();
+      allow create: if isManagerOrOwner()
+        && isValidString(request.resource.data.name, 1, 160)
+        && validNonNegativeNumber(request.resource.data.sellingPrice)
+        && validNonNegativeNumber(request.resource.data.purchasePrice);
+      allow update: if isManagerOrOwner()
+        && isValidString(request.resource.data.name, 1, 160)
+        && validNonNegativeNumber(request.resource.data.sellingPrice)
+        && validNonNegativeNumber(request.resource.data.purchasePrice)
+        && request.resource.data.version >= resource.data.version;
+      allow delete: if isOwner();
+    }
+
+    match /productVariants/{variantId} {
+      allow read: if isActiveEmployee();
+      allow create: if isManagerOrOwner()
+        && request.resource.data.size in ['XS', 'S', 'M', 'L', 'XL', 'XXL']
+        && isValidString(request.resource.data.color, 1, 60)
+        && request.resource.data.quantity is int;
+      // Cashiers may decrement stock ONLY via valid sales updates (version monotonic)
+      allow update: if isManagerOrOwner()
+        || (isActiveEmployee()
+          && request.resource.data.productId == resource.data.productId
+          && request.resource.data.sku == resource.data.sku
+          && request.resource.data.size == resource.data.size
+          && request.resource.data.color == resource.data.color
+          && request.resource.data.quantity is int
+          && request.resource.data.quantity < resource.data.quantity
+          && request.resource.data.version == resource.data.version + 1);
+      allow delete: if isOwner();
+    }
+
+    // ─── Customers ───────────────────────────────────────────────────────
+    match /customers/{customerId} {
+      allow read: if isActiveEmployee();
+      allow create: if isActiveEmployee()
+        && isValidString(request.resource.data.name, 1, 120);
+      allow update: if isActiveEmployee()
+        && isValidString(request.resource.data.name, 1, 120)
+        && validNonNegativeNumber(request.resource.data.totalDebt);
+      allow delete: if isOwner();
+    }
+
+    // ─── Sales & Sale Items (Immutable Ledgers) ──────────────────────────
+    match /sales/{saleId} {
+      // Cashiers can read only their own sales; Managers & Owners can read all
+      allow read: if isManagerOrOwner()
+        || (isActiveEmployee() && resource.data.employeeId == request.auth.uid);
+      allow create: if isActiveEmployee()
+        && isActorSelf(request.resource.data)
+        && validNonNegativeNumber(request.resource.data.total)
+        && validNonNegativeNumber(request.resource.data.paidAmount)
+        && validNonNegativeNumber(request.resource.data.remainingAmount)
+        && request.resource.data.status in ['COMPLETED', 'PARTIAL', 'DEBT'];
+      // Prevent altering historical totals; allow payment status/returned tracking updates only
+      allow update: if (isManagerOrOwner() || (isActiveEmployee() && resource.data.employeeId == request.auth.uid))
+        && request.resource.data.total == resource.data.total
+        && request.resource.data.subtotal == resource.data.subtotal
+        && request.resource.data.employeeId == resource.data.employeeId
+        && request.resource.data.invoiceNumber == resource.data.invoiceNumber;
+      allow delete: if false; // Never delete completed sales; use reversal entries.
+    }
+
+    match /saleItems/{itemId} {
+      allow read: if isManagerOrOwner()
+        || (isActiveEmployee() && resource.data.userId == request.auth.uid);
+      allow create: if isActiveEmployee()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity > 0;
+      allow update, delete: if false;
+    }
+
+    // ─── Payments (Append-Only) ──────────────────────────────────────────
+    match /payments/{paymentId} {
+      allow read: if isManagerOrOwner()
+        || (isActiveEmployee() && resource.data.employeeId == request.auth.uid);
+      allow create: if isActiveEmployee()
+        && request.resource.data.employeeId == request.auth.uid
+        && validNonNegativeNumber(request.resource.data.amount)
+        && request.resource.data.amount > 0;
+      allow update, delete: if false;
+    }
+
+    // ─── Returns (Append-Only Reversal Records) ──────────────────────────
+    match /returns/{returnId} {
+      allow read: if isManagerOrOwner();
+      allow create: if isManagerOrOwner()
+        && request.resource.data.employeeId == request.auth.uid
+        && validNonNegativeNumber(request.resource.data.refundAmount);
+      allow update, delete: if false;
+    }
+
+    // ─── Stock Movements (Append-Only Ledger) ────────────────────────────
+    match /stockMovements/{movementId} {
+      allow read: if isActiveEmployee();
+      allow create: if isActiveEmployee()
+        && request.resource.data.employeeId == request.auth.uid
+        && request.resource.data.quantityDelta is int;
+      allow update, delete: if false;
+    }
+
+    // ─── Expenses (OWNER only for financials; MANAGER can create if permitted) ──
+    match /expenses/{expenseId} {
+      allow read: if isOwner();
+      allow create: if isOwner()
+        && request.resource.data.employeeId == request.auth.uid
+        && validNonNegativeNumber(request.resource.data.amount)
+        && request.resource.data.amount > 0;
+      allow update: if isOwner()
+        && validNonNegativeNumber(request.resource.data.amount);
+      allow delete: if false; // Reversal entry pattern
+    }
+
+    // ─── Suppliers & Purchases (MANAGER / OWNER) ─────────────────────────
+    match /suppliers/{supplierId} {
+      allow read: if isManagerOrOwner();
+      allow create, update: if isManagerOrOwner()
+        && isValidString(request.resource.data.name, 1, 140);
+      allow delete: if isOwner();
+    }
+
+    match /purchases/{purchaseId} {
+      allow read: if isManagerOrOwner();
+      allow create, update: if isManagerOrOwner()
+        && validNonNegativeNumber(request.resource.data.totalAmount);
+      allow delete: if false;
+    }
+
+    match /purchaseItems/{itemId} {
+      allow read: if isManagerOrOwner();
+      allow create: if isManagerOrOwner()
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity > 0;
+      allow update, delete: if false;
+    }
+
+    // ─── Audit Logs (Append-Only, OWNER reads) ───────────────────────────
+    match /auditLogs/{logId} {
+      allow read: if isOwner();
+      allow create: if isActiveEmployee()
+        && request.resource.data.employeeId == request.auth.uid
+        && isValidString(request.resource.data.action, 1, 100);
+      allow update, delete: if false;
+    }
+
+    // ─── Settings & Backups (OWNER writes) ───────────────────────────────
+    match /settings/{settingId} {
+      allow read: if isActiveEmployee();
+      allow create, update: if isOwner();
+      allow delete: if false;
+    }
+
+    // Default deny everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
