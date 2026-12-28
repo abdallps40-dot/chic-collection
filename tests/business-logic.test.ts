@@ -24,6 +24,7 @@ import {
   saveProductWithVariants,
   saveSupplier,
   setSupplierActive,
+  updateDeliveryOrder,
   type Actor,
 } from '@/db/operations';
 import { ALGERIA_COMMUNES, ALGERIA_WILAYAS, getCommunesByWilaya } from '@/data/algeria69';
@@ -792,5 +793,72 @@ describe("D'alli luxe — 10 Real Store Scenarios", () => {
     await deleteDeliveryOrder(owner, o3.id);
     expect(await db.deliveryOrders.get(o3.id)).toBeUndefined();
     expect((await db.productVariants.get(v.id))?.quantity).toBe(8);
+  });
+
+  it('Deliveries: free-text parcel content & edit work without pre-saved inventory products', async () => {
+    const customOrder = await createDeliveryOrder(cashier, {
+      customerName: 'نور الهدى',
+      customerPhone: '0559112233',
+      wilayaCode: 69,
+      wilayaNameAr: 'الأبيض سيدي الشيخ',
+      wilayaNameFr: 'El Abiodh Sidi Cheikh',
+      communeId: getCommunesByWilaya(69)[0].id,
+      communeNameAr: getCommunesByWilaya(69)[0].ar,
+      communeNameFr: getCommunesByWilaya(69)[0].fr,
+      parcelContent: 'فستان عنابي L + شال ذهبي',
+      manualProductTotal: 6500,
+      deliveryFee: 800,
+      items: [],
+    });
+
+    expect(customOrder.items).toHaveLength(0);
+    expect(customOrder.parcelContent).toBe('فستان عنابي L + شال ذهبي');
+    expect(customOrder.productTotal).toBe(6500);
+    expect(customOrder.totalCod).toBe(7300);
+
+    // Edit parcel content and total
+    const edited = await updateDeliveryOrder(cashier, customOrder.id, {
+      customerName: 'نور الهدى',
+      customerPhone: '0559112233',
+      wilayaCode: 69,
+      wilayaNameAr: 'الأبيض سيدي الشيخ',
+      wilayaNameFr: 'El Abiodh Sidi Cheikh',
+      communeId: getCommunesByWilaya(69)[0].id,
+      communeNameAr: getCommunesByWilaya(69)[0].ar,
+      communeNameFr: getCommunesByWilaya(69)[0].fr,
+      parcelContent: 'فستان عنابي L + شال ذهبي + حقيبة صغيرة',
+      manualProductTotal: 8000,
+      deliveryFee: 800,
+      discountAmount: 500,
+    });
+    expect(edited.version).toBe(2);
+    expect(edited.parcelContent).toBe('فستان عنابي L + شال ذهبي + حقيبة صغيرة');
+    expect(edited.productTotal).toBe(7500);
+    expect(edited.totalCod).toBe(8300);
+
+    // Return on free-text parcel sets restocked: false
+    const retOrder = await createDeliveryOrder(cashier, {
+      customerName: 'هاجر',
+      customerPhone: '0662001122',
+      wilayaCode: 16,
+      wilayaNameAr: 'الجزائر',
+      wilayaNameFr: 'Alger',
+      communeId: getCommunesByWilaya(16)[0].id,
+      communeNameAr: getCommunesByWilaya(16)[0].ar,
+      communeNameFr: getCommunesByWilaya(16)[0].fr,
+      parcelContent: 'قميص أبيض M',
+      manualProductTotal: 3500,
+      items: [],
+    });
+    const returned = await markDeliveryReturned(cashier, retOrder.id, { reason: 'رقم مغلق', restock: true });
+    expect(returned.status).toBe('RETURNED');
+    expect(returned.restocked).toBe(false);
+
+    // Deliver free-text parcel converts into real Sale with custom itemsSummary
+    const { sale } = await markDeliveryDelivered(cashier, edited.id, 'CASH');
+    expect(sale.total).toBe(7500);
+    expect(sale.itemsSummary).toBe('فستان عنابي L + شال ذهبي + حقيبة صغيرة');
+    const summary = await computeFinancialSummary(todayISO(), todayISO());
+    expect(summary.totalRevenue).toBe(7500);
   });
 });

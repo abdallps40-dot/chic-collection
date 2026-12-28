@@ -125,7 +125,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   // Boot & restore session
   useEffect(() => {
     syncEngine.start();
-    const unsubSync = syncEngine.subscribe(setSync);
+    const unsubSync = syncEngine.subscribe((next) => {
+      setSync((prev) => {
+        if (
+          prev.badge === next.badge &&
+          prev.isOnline === next.isOnline &&
+          prev.isSyncing === next.isSyncing &&
+          prev.cloudEnabled === next.cloudEnabled &&
+          prev.pendingCount === next.pendingCount &&
+          prev.errorCount === next.errorCount &&
+          prev.conflictCount === next.conflictCount &&
+          prev.lastSyncAt === next.lastSyncAt &&
+          prev.stockSnapshotAt === next.stockSnapshotAt &&
+          prev.lastError === next.lastError
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    });
 
     let unsubAuth: (() => void) | undefined;
 
@@ -427,35 +445,62 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
   }, [lang, notify, simulatedOffline]);
 
-  const value: AppContextValue = {
-    employee,
-    actor,
-    settings,
-    lang,
-    theme,
-    t: translations[lang],
-    dir: getDir(lang),
-    sync,
-    activePage,
-    setActivePage,
-    setLanguage,
-    setTheme,
-    refreshSettings,
-    loginLocal,
-    loginWithGoogle,
-    loginWithEmail,
-    sendPasswordReset,
-    logout,
-    notify,
-    toasts,
-    dismissToast,
-    bootReady,
-    needsSetup,
-    recheckSetup,
-    cloudConfigured: isFirebaseConfigured,
-    simulatedOffline,
-    toggleSimulatedOffline,
-  };
+  const value: AppContextValue = useMemo(
+    () => ({
+      employee,
+      actor,
+      settings,
+      lang,
+      theme,
+      t: translations[lang],
+      dir: getDir(lang),
+      sync,
+      activePage,
+      setActivePage,
+      setLanguage,
+      setTheme,
+      refreshSettings,
+      loginLocal,
+      loginWithGoogle,
+      loginWithEmail,
+      sendPasswordReset,
+      logout,
+      notify,
+      toasts,
+      dismissToast,
+      bootReady,
+      needsSetup,
+      recheckSetup,
+      cloudConfigured: isFirebaseConfigured,
+      simulatedOffline,
+      toggleSimulatedOffline,
+    }),
+    [
+      employee,
+      actor,
+      settings,
+      lang,
+      theme,
+      sync,
+      activePage,
+      setLanguage,
+      setTheme,
+      refreshSettings,
+      loginLocal,
+      loginWithGoogle,
+      loginWithEmail,
+      sendPasswordReset,
+      logout,
+      notify,
+      toasts,
+      dismissToast,
+      bootReady,
+      needsSetup,
+      recheckSetup,
+      simulatedOffline,
+      toggleSimulatedOffline,
+    ]
+  );
 
   return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 };

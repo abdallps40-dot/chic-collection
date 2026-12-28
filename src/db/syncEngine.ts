@@ -77,9 +77,13 @@ class OfflineSyncEngine {
       }
 
       this.intervalHandle = setInterval(() => {
-        if (this.isOnline() && isFirebaseConfigured && auth?.currentUser) {
-          void this.syncPending();
+        if (!this.isOnline() || !isFirebaseConfigured || !auth?.currentUser) return;
+        const activeTag =
+          typeof document !== 'undefined' ? document.activeElement?.tagName : undefined;
+        if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
+          return; // Defer periodic background pull/sync while user is actively typing
         }
+        void this.syncPending();
       }, 30_000);
     }
 

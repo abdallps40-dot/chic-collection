@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   CheckCircle2,
+  Edit2,
   MapPin,
   Package,
   PackageCheck,
@@ -21,6 +22,7 @@ import {
   deleteDeliveryOrder,
   markDeliveryDelivered,
   markDeliveryReturned,
+  updateDeliveryOrder,
 } from '@/db/operations';
 import {
   ALGERIA_WILAYAS,
@@ -68,8 +70,9 @@ export const DeliveryOrdersPage: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | DeliveryStatus>('ALL');
   const [search, setSearch] = useState('');
 
-  // Create Delivery Order Modal
+  // Create / Edit Delivery Order Modal
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingOrder, setEditingOrder] = useState<DeliveryOrder | null>(null);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [wilayaCode, setWilayaCode] = useState<number>(16); // Default Alger
@@ -78,10 +81,13 @@ export const DeliveryOrdersPage: React.FC = () => {
   const [address, setAddress] = useState('');
   const [deliveryCompany, setDeliveryCompany] = useState('');
   const [trackingCode, setTrackingCode] = useState('');
+  const [parcelContent, setParcelContent] = useState('');
+  const [manualProductTotal, setManualProductTotal] = useState('');
   const [deliveryFee, setDeliveryFee] = useState('');
   const [discountAmount, setDiscountAmount] = useState('0');
   const [notes, setNotes] = useState('');
   const [lines, setLines] = useState<OrderLineDraft[]>([]);
+  const [showInventoryPicker, setShowInventoryPicker] = useState(false);
   const [pickVariantId, setPickVariantId] = useState('');
   const [pickQty, setPickQty] = useState('1');
   const [saving, setSaving] = useState(false);
@@ -143,16 +149,24 @@ export const DeliveryOrdersPage: React.FC = () => {
     });
   }, [orders, statusFilter, search]);
 
-  const draftSubtotal = useMemo(
+  const linesSubtotal = useMemo(
     () => lines.reduce((acc, l) => addMoney(acc, mulMoney(l.unitSellingPrice, l.quantity)), 0),
     [lines]
   );
+  const manualTotalNum = manualProductTotal.trim() !== '' ? Math.max(0, roundMoney(Number(manualProductTotal) || 0)) : null;
+  const draftSubtotal =
+    editingOrder
+      ? manualTotalNum ?? editingOrder.subtotal
+      : lines.length > 0
+        ? manualTotalNum ?? linesSubtotal
+        : manualTotalNum ?? 0;
   const draftDiscount = Math.min(draftSubtotal, Math.max(0, roundMoney(Number(discountAmount) || 0)));
   const draftProductTotal = Math.max(0, subMoney(draftSubtotal, draftDiscount));
   const draftFee = Math.max(0, roundMoney(Number(deliveryFee) || 0));
   const draftCod = addMoney(draftProductTotal, draftFee);
 
   const openCreateModal = () => {
+    setEditingOrder(null);
     setCustomerName('');
     setCustomerPhone('');
     const defaultWilaya = 16;
@@ -163,12 +177,51 @@ export const DeliveryOrdersPage: React.FC = () => {
     setAddress('');
     setDeliveryCompany('');
     setTrackingCode('');
+    setParcelContent('');
+    setManualProductTotal('');
     setDeliveryFee('');
     setDiscountAmount('0');
     setNotes('');
     setLines([]);
+    setShowInventoryPicker(false);
     setPickVariantId(variants[0]?.id || '');
     setPickQty('1');
+    setCreateOpen(true);
+  };
+
+  const openEditModal = (order: DeliveryOrder) => {
+    setEditingOrder(order);
+    setCustomerName(order.customerName);
+    setCustomerPhone(order.customerPhone);
+    setWilayaCode(order.wilayaCode);
+    setCommuneSearch('');
+    setCommuneId(order.communeId);
+    setAddress(order.address || '');
+    setDeliveryCompany(order.deliveryCompany || '');
+    setTrackingCode(order.trackingCode || '');
+    setParcelContent(
+      order.parcelContent ||
+        order.items
+          .map((i) => `${i.productName} (${i.color}/${i.size}) ×${i.quantity}`)
+          .join(' + ')
+    );
+    setManualProductTotal(String(order.subtotal));
+    setDeliveryFee(order.deliveryFee > 0 ? String(order.deliveryFee) : '');
+    setDiscountAmount(String(order.discountAmount || 0));
+    setNotes(order.notes || '');
+    setLines(
+      order.items.map((i) => ({
+        variantId: i.variantId,
+        productName: i.productName,
+        color: i.color,
+        size: i.size,
+        sku: i.sku,
+        availableStock: 0,
+        quantity: i.quantity,
+        unitSellingPrice: i.unitSellingPrice,
+      }))
+    );
+    setShowInventoryPicker(false);
     setCreateOpen(true);
   };
 
@@ -221,6 +274,7 @@ export const DeliveryOrdersPage: React.FC = () => {
     );
     if (match) {
       addVariantLine(match.id, 1);
+      setShowInventoryPicker(true);
       notify(`${match.productName} (${match.color}/${match.size})`, 'success');
       return;
     }
@@ -231,6 +285,7 @@ export const DeliveryOrdersPage: React.FC = () => {
       const firstVar = variants.find((v) => v.productId === prod.id);
       if (firstVar) {
         addVariantLine(firstVar.id, 1);
+        setShowInventoryPicker(true);
         notify(`${firstVar.productName} (${firstVar.color}/${firstVar.size})`, 'success');
         return;
       }
@@ -245,7 +300,9 @@ export const DeliveryOrdersPage: React.FC = () => {
       notify(t.common.required, 'warning');
       return;
     }
-    if (lines.length === 0) {
+    const hasContent = parcelContent.trim().length > 0;
+    const hasLines = lines.length > 0;
+    if (!hasContent && !hasLines) {
       notify(t.deliveries.noItems, 'warning');
       return;
     }
@@ -258,29 +315,53 @@ export const DeliveryOrdersPage: React.FC = () => {
 
     setSaving(true);
     try {
-      await createDeliveryOrder(actor, {
-        customerName,
-        customerPhone,
-        wilayaCode: wilaya.code,
-        wilayaNameAr: wilaya.ar,
-        wilayaNameFr: wilaya.fr,
-        communeId: commune.id,
-        communeNameAr: commune.ar,
-        communeNameFr: commune.fr,
-        address,
-        deliveryCompany,
-        trackingCode,
-        notes,
-        deliveryFee: draftFee,
-        discountAmount: draftDiscount,
-        items: lines.map((l) => ({
-          variantId: l.variantId,
-          quantity: l.quantity,
-          unitSellingPrice: l.unitSellingPrice,
-        })),
-      });
+      if (editingOrder) {
+        await updateDeliveryOrder(actor, editingOrder.id, {
+          customerName,
+          customerPhone,
+          wilayaCode: wilaya.code,
+          wilayaNameAr: wilaya.ar,
+          wilayaNameFr: wilaya.fr,
+          communeId: commune.id,
+          communeNameAr: commune.ar,
+          communeNameFr: commune.fr,
+          address,
+          deliveryCompany,
+          trackingCode,
+          notes,
+          parcelContent,
+          manualProductTotal: draftSubtotal,
+          deliveryFee: draftFee,
+          discountAmount: draftDiscount,
+        });
+      } else {
+        await createDeliveryOrder(actor, {
+          customerName,
+          customerPhone,
+          wilayaCode: wilaya.code,
+          wilayaNameAr: wilaya.ar,
+          wilayaNameFr: wilaya.fr,
+          communeId: commune.id,
+          communeNameAr: commune.ar,
+          communeNameFr: commune.fr,
+          address,
+          deliveryCompany,
+          trackingCode,
+          notes,
+          parcelContent,
+          manualProductTotal: manualTotalNum ?? undefined,
+          deliveryFee: draftFee,
+          discountAmount: draftDiscount,
+          items: lines.map((l) => ({
+            variantId: l.variantId,
+            quantity: l.quantity,
+            unitSellingPrice: l.unitSellingPrice,
+          })),
+        });
+      }
       notify(t.common.success, 'success');
       setCreateOpen(false);
+      setEditingOrder(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : t.common.error;
       if (msg.startsWith('INSUFFICIENT_STOCK:')) {
@@ -480,8 +561,13 @@ export const DeliveryOrdersPage: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Items */}
+                {/* Parcel Contents */}
                 <div className="space-y-1 text-xs">
+                  {o.parcelContent && (
+                    <div className="font-semibold text-[var(--text-primary)] whitespace-pre-line break-words">
+                      {o.parcelContent}
+                    </div>
+                  )}
                   {o.items.map((item, idx) => (
                     <div key={idx} className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
                       <span className="truncate">
@@ -537,14 +623,14 @@ export const DeliveryOrdersPage: React.FC = () => {
 
                 {/* Action Buttons for SENT Orders */}
                 {o.status === 'SENT' && (
-                  <div className="mt-auto pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2">
+                  <div className="mt-auto pt-2 border-t border-[var(--border-subtle)] flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => {
                         setDeliverMethod('CASH');
                         setDeliverTarget(o);
                       }}
-                      className="flex-1 py-2 px-2.5 rounded-xl bg-[#27865B] hover:bg-[#1f6d4a] text-white text-xs font-bold transition inline-flex items-center justify-center gap-1 cursor-pointer"
+                      className="flex-1 py-2 px-2 rounded-xl bg-[#27865B] hover:bg-[#1f6d4a] text-white text-xs font-bold transition inline-flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       {t.deliveries.markDelivered}
@@ -553,13 +639,22 @@ export const DeliveryOrdersPage: React.FC = () => {
                       type="button"
                       onClick={() => {
                         setReturnReason('');
-                        setReturnRestock(true);
+                        setReturnRestock(o.items.length > 0);
                         setReturnTarget(o);
                       }}
-                      className="flex-1 py-2 px-2.5 rounded-xl bg-[#D94B4B]/12 hover:bg-[#D94B4B]/20 text-[#D94B4B] border border-[#D94B4B]/25 text-xs font-bold transition inline-flex items-center justify-center gap-1 cursor-pointer"
+                      className="flex-1 py-2 px-2 rounded-xl bg-[#D94B4B]/12 hover:bg-[#D94B4B]/20 text-[#D94B4B] border border-[#D94B4B]/25 text-xs font-bold transition inline-flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       {t.deliveries.markReturned}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(o)}
+                      className="p-2 rounded-xl border border-[var(--border-color)] text-[#C6A46C] hover:bg-[var(--bg-subtle)] transition cursor-pointer shrink-0"
+                      aria-label={t.common.edit}
+                      title={t.common.edit}
+                    >
+                      <Edit2 className="w-4 h-4" />
                     </button>
                     {canDelete && (
                       <button
@@ -574,16 +669,26 @@ export const DeliveryOrdersPage: React.FC = () => {
                   </div>
                 )}
 
-                {o.status === 'RETURNED' && canDelete && (
-                  <div className="mt-auto pt-1 flex justify-end">
+                {o.status === 'RETURNED' && (
+                  <div className="mt-auto pt-1 flex items-center justify-end gap-3">
                     <button
                       type="button"
-                      onClick={() => setDeleteTarget(o)}
-                      className="text-[11px] text-[var(--text-muted)] hover:text-[#D94B4B] inline-flex items-center gap-1 cursor-pointer"
+                      onClick={() => openEditModal(o)}
+                      className="text-[11px] text-[#C6A46C] font-semibold hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
-                      <Trash2 className="w-3 h-3" />
-                      {t.common.delete}
+                      <Edit2 className="w-3 h-3" />
+                      {t.common.edit}
                     </button>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteTarget(o)}
+                        className="text-[11px] text-[var(--text-muted)] hover:text-[#D94B4B] inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                        {t.common.delete}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -722,78 +827,122 @@ export const DeliveryOrdersPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Items Picker */}
-          <div className="space-y-2 p-3 rounded-2xl border border-[var(--border-color)]">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-bold">{t.deliveries.items}</span>
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-[#C6A46C]/15 text-[#9F7F48] cursor-pointer"
-              >
-                <QrCode className="w-3.5 h-3.5" />
-                {t.products.scanCode}
-              </button>
+          {/* Custom Free-Text Parcel Content & Price */}
+          <div className="space-y-3 p-3.5 rounded-2xl border border-[#C6A46C]/45 bg-[#C6A46C]/6">
+            <div>
+              <label className="block text-xs font-bold text-[var(--text-primary)] mb-1">
+                {t.deliveries.parcelContent}
+              </label>
+              <textarea
+                className="input-luxury text-sm"
+                rows={2}
+                placeholder={t.deliveries.parcelContentPlaceholder}
+                value={parcelContent}
+                onChange={(e) => setParcelContent(e.target.value)}
+              />
             </div>
-            <div className="grid grid-cols-12 gap-2">
-              <select
-                className="input-luxury col-span-7 sm:col-span-8 text-xs"
-                value={pickVariantId}
-                onChange={(e) => setPickVariantId(e.target.value)}
-              >
-                {variants.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.productName} ({v.color}/{v.size}) — {v.quantity}
-                  </option>
-                ))}
-              </select>
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                {t.deliveries.manualProductTotal} ({t.common.currency})
+              </label>
               <input
                 type="number"
-                min="1"
-                className="input-luxury col-span-2 text-xs tabular-nums"
-                value={pickQty}
-                onChange={(e) => setPickQty(e.target.value)}
+                min="0"
+                className="input-luxury tabular-nums"
+                placeholder={lines.length > 0 ? String(linesSubtotal) : '0'}
+                value={manualProductTotal}
+                onChange={(e) => setManualProductTotal(e.target.value)}
               />
-              <button
-                type="button"
-                onClick={handleAddLine}
-                className="btn-primary col-span-3 sm:col-span-2 text-xs py-2 cursor-pointer"
-              >
-                + {t.common.add}
-              </button>
             </div>
+          </div>
 
-            {lines.length === 0 ? (
-              <p className="text-[11px] text-[var(--text-muted)] text-center py-2">
-                {t.deliveries.noItems}
-              </p>
-            ) : (
-              <div className="space-y-1.5 pt-1">
-                {lines.map((l) => (
-                  <div
-                    key={l.variantId}
-                    className="flex items-center justify-between gap-2 p-2 rounded-xl bg-[var(--bg-subtle)] text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold truncate">
-                        {l.productName} ({l.color}/{l.size})
-                      </div>
-                      <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
-                        ×{l.quantity} — {formatDZD(mulMoney(l.unitSellingPrice, l.quantity), lang)}
-                      </div>
-                    </div>
+          {/* Optional Inventory Link (disabled while editing existing linked items) */}
+          {!editingOrder && (
+            <div className="rounded-2xl border border-[var(--border-color)] overflow-hidden">
+              <div className="flex items-center justify-between gap-2 px-3 py-2.5 bg-[var(--bg-subtle)]/40">
+                <button
+                  type="button"
+                  onClick={() => setShowInventoryPicker((v) => !v)}
+                  className="text-xs font-semibold text-[var(--text-secondary)] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus className={`w-3.5 h-3.5 transition-transform ${showInventoryPicker ? 'rotate-45' : ''}`} />
+                  {t.deliveries.optionalInventoryLink}
+                  {lines.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[#C6A46C]/20 text-[#8A6A32] tabular-nums">
+                      {lines.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScannerOpen(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-[#C6A46C]/15 text-[#9F7F48] cursor-pointer"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  {t.products.scanCode}
+                </button>
+              </div>
+
+              {(showInventoryPicker || lines.length > 0) && (
+                <div className="p-3 space-y-2 border-t border-[var(--border-color)]">
+                  <div className="grid grid-cols-12 gap-2">
+                    <select
+                      className="input-luxury col-span-7 sm:col-span-8 text-xs"
+                      value={pickVariantId}
+                      onChange={(e) => setPickVariantId(e.target.value)}
+                    >
+                      {variants.map((v) => (
+                        <option key={v.id} value={v.id}>
+                          {v.productName} ({v.color}/{v.size}) — {v.quantity}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="number"
+                      min="1"
+                      className="input-luxury col-span-2 text-xs tabular-nums"
+                      value={pickQty}
+                      onChange={(e) => setPickQty(e.target.value)}
+                    />
                     <button
                       type="button"
-                      onClick={() => setLines((prev) => prev.filter((x) => x.variantId !== l.variantId))}
-                      className="p-1.5 text-[#D94B4B] hover:bg-[#D94B4B]/10 rounded-lg cursor-pointer"
+                      onClick={handleAddLine}
+                      className="btn-primary col-span-3 sm:col-span-2 text-xs py-2 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      + {t.common.add}
                     </button>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+
+                  {lines.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {lines.map((l) => (
+                        <div
+                          key={l.variantId}
+                          className="flex items-center justify-between gap-2 p-2 rounded-xl bg-[var(--bg-subtle)] text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold truncate">
+                              {l.productName} ({l.color}/{l.size})
+                            </div>
+                            <div className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                              ×{l.quantity} — {formatDZD(mulMoney(l.unitSellingPrice, l.quantity), lang)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setLines((prev) => prev.filter((x) => x.variantId !== l.variantId))}
+                            className="p-1.5 text-[#D94B4B] hover:bg-[#D94B4B]/10 rounded-lg cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Delivery Fee, Discount, Tracking & Notes */}
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">

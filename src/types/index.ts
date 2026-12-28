@@ -336,6 +336,7 @@ export interface DeliveryOrder extends BaseEntity {
   deliveryCompany?: string;
   trackingCode?: string;
   notes?: string;
+  parcelContent?: string; // Free-text parcel description written manually by user
   items: DeliveryOrderItem[];
   subtotal: number;
   discountAmount: number;
@@ -369,6 +370,7 @@ export interface AuditLog extends BaseEntity {
     | 'SALE_REVERSED'
     | 'RETURN_PROCESSED'
     | 'DELIVERY_CREATED'
+    | 'DELIVERY_UPDATED'
     | 'DELIVERY_DELIVERED'
     | 'DELIVERY_RETURNED'
     | 'DELIVERY_CANCELLED'

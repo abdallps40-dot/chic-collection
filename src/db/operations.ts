@@ -1730,9 +1730,12 @@ export interface CreateDeliveryOrderInput {
   deliveryCompany?: string;
   trackingCode?: string;
   notes?: string;
+  parcelContent?: string;
+  manualProductTotal?: number;
+  manualCost?: number;
   deliveryFee?: number;
   discountAmount?: number;
-  items: Array<{
+  items?: Array<{
     variantId: string;
     quantity: number;
     unitSellingPrice?: number;
@@ -1749,7 +1752,10 @@ export async function createDeliveryOrder(
   const customerPhone = input.customerPhone.trim();
   if (!customerName || !customerPhone) throw new Error('CUSTOMER_INFO_REQUIRED');
   if (!input.wilayaCode || !input.communeId) throw new Error('LOCATION_REQUIRED');
-  if (!input.items.length) throw new Error('EMPTY_ITEMS');
+
+  const rawItems = input.items || [];
+  const customContent = (input.parcelContent || '').trim();
+  if (rawItems.length === 0 && !customContent) throw new Error('EMPTY_ITEMS');
 
   const settings = await getOrCreateSettings();
   const canNegative =
@@ -1772,7 +1778,7 @@ export async function createDeliveryOrder(
     'rw',
     [db.deliveryOrders, db.products, db.productVariants, db.stockMovements],
     async () => {
-      for (const line of input.items) {
+      for (const line of rawItems) {
         const qty = Math.floor(line.quantity);
         if (qty <= 0) continue;
         const variant = await db.productVariants.get(line.variantId);
@@ -1842,7 +1848,16 @@ export async function createDeliveryOrder(
         stockMovements.push(movement);
       }
 
-      if (orderItems.length === 0) throw new Error('EMPTY_ITEMS');
+      if (orderItems.length === 0 && !customContent) throw new Error('EMPTY_ITEMS');
+
+      // Allow free-text parcel orders (or manual subtotal override) without forcing inventory picks
+      if (orderItems.length === 0) {
+        subtotal = Math.max(0, roundMoney(input.manualProductTotal || 0));
+        totalCost = Math.max(0, roundMoney(input.manualCost || 0));
+        totalQuantity = 1;
+      } else if (typeof input.manualProductTotal === 'number' && input.manualProductTotal >= 0) {
+        subtotal = roundMoney(input.manualProductTotal);
+      }
 
       const discountAmount = Math.min(subtotal, Math.max(0, roundMoney(input.discountAmount || 0)));
       const productTotal = Math.max(0, subMoney(subtotal, discountAmount));
@@ -1865,6 +1880,7 @@ export async function createDeliveryOrder(
         deliveryCompany: input.deliveryCompany?.trim() || undefined,
         trackingCode: input.trackingCode?.trim() || undefined,
         notes: input.notes?.trim() || undefined,
+        parcelContent: customContent || undefined,
         items: orderItems,
         subtotal,
         discountAmount,
@@ -1897,6 +1913,95 @@ export async function createDeliveryOrder(
     `إرسال طلبية ${saved.orderNumber} — ${saved.customerName} (${saved.wilayaCode} ${saved.wilayaNameAr} / ${saved.communeNameAr})`
   );
   return saved;
+}
+
+export interface UpdateDeliveryOrderInput {
+  customerName: string;
+  customerPhone: string;
+  wilayaCode: number;
+  wilayaNameAr: string;
+  wilayaNameFr: string;
+  communeId: number;
+  communeNameAr: string;
+  communeNameFr: string;
+  address?: string;
+  deliveryCompany?: string;
+  trackingCode?: string;
+  notes?: string;
+  parcelContent?: string;
+  manualProductTotal?: number;
+  deliveryFee?: number;
+  discountAmount?: number;
+}
+
+export async function updateDeliveryOrder(
+  actor: Actor,
+  orderId: string,
+  input: UpdateDeliveryOrderInput
+): Promise<DeliveryOrder> {
+  if (!hasPermission(actor.role, 'pos:sell')) throw new Error('UNAUTHORIZED');
+  const existing = await db.deliveryOrders.get(orderId);
+  if (!existing) throw new Error('ORDER_NOT_FOUND');
+  if (existing.status === 'DELIVERED') throw new Error('DELIVERED_ORDER_IMMUTABLE');
+
+  const customerName = input.customerName.trim();
+  const customerPhone = input.customerPhone.trim();
+  if (!customerName || !customerPhone) throw new Error('CUSTOMER_INFO_REQUIRED');
+  if (!input.wilayaCode || !input.communeId) throw new Error('LOCATION_REQUIRED');
+
+  const customContent = (input.parcelContent ?? '').trim();
+  if (existing.items.length === 0 && !customContent) {
+    throw new Error('EMPTY_ITEMS');
+  }
+
+  const subtotal =
+    typeof input.manualProductTotal === 'number' && input.manualProductTotal >= 0
+      ? roundMoney(input.manualProductTotal)
+      : existing.subtotal;
+  const discountAmount = Math.min(
+    subtotal,
+    Math.max(0, roundMoney(input.discountAmount ?? existing.discountAmount))
+  );
+  const productTotal = Math.max(0, subMoney(subtotal, discountAmount));
+  const deliveryFee = Math.max(0, roundMoney(input.deliveryFee ?? existing.deliveryFee));
+  const totalCod = addMoney(productTotal, deliveryFee);
+
+  const updated: DeliveryOrder = {
+    ...existing,
+    customerName,
+    customerPhone,
+    wilayaCode: input.wilayaCode,
+    wilayaNameAr: input.wilayaNameAr,
+    wilayaNameFr: input.wilayaNameFr,
+    communeId: input.communeId,
+    communeNameAr: input.communeNameAr,
+    communeNameFr: input.communeNameFr,
+    address: input.address?.trim() || undefined,
+    deliveryCompany: input.deliveryCompany?.trim() || undefined,
+    trackingCode: input.trackingCode?.trim() || undefined,
+    notes: input.notes?.trim() || undefined,
+    parcelContent: customContent || undefined,
+    subtotal,
+    discountAmount,
+    productTotal,
+    deliveryFee,
+    totalCod,
+    updatedAt: nowISO(),
+    userId: actor.id,
+    version: existing.version + 1,
+    syncStatus: 'pending',
+  };
+
+  await db.deliveryOrders.put(updated);
+  await syncEngine.enqueue('deliveryOrders', updated.id, 'UPDATE', updated as any, actor.id, existing.version);
+  await logAudit(
+    actor,
+    'DELIVERY_UPDATED',
+    'deliveryOrder',
+    updated.id,
+    `تعديل طلبية ${updated.orderNumber} — ${updated.customerName}`
+  );
+  return updated;
 }
 
 /**
@@ -1943,9 +2048,11 @@ export async function markDeliveryDelivered(
     costOfGoodsSold: existing.totalCost,
     grossProfit,
     totalQuantity: existing.totalQuantity,
-    itemsSummary: existing.items
-      .map((i) => `${i.productName} (${i.color}/${i.size}) ×${i.quantity}`)
-      .join('، '),
+    itemsSummary:
+      existing.parcelContent?.trim() ||
+      existing.items
+        .map((i) => `${i.productName} (${i.color}/${i.size}) ×${i.quantity}`)
+        .join('، '),
     status: 'COMPLETED',
     primaryPaymentMethod: paymentMethod,
     paymentMethods: [{ method: paymentMethod, amount: existing.productTotal }],
@@ -2104,12 +2211,13 @@ export async function markDeliveryReturned(
         }
       }
 
+      const actuallyRestocked = existing.items.length > 0 && restock;
       const updated: DeliveryOrder = {
         ...existing,
         status: 'RETURNED',
         returnedAt: ts,
         returnReason: options.reason?.trim() || 'عدم الاستلام',
-        restocked: restock,
+        restocked: actuallyRestocked,
         updatedAt: ts,
         userId: actor.id,
         version: existing.version + 1,
