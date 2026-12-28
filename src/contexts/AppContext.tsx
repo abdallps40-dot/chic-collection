@@ -4,9 +4,12 @@ import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendPasswordResetEmail,
   signInWithCredential,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  type User as FirebaseUser,
 } from 'firebase/auth';
 import { doc, getDoc } from 'firebase/firestore';
 import { db } from '@/db/schema';
@@ -40,6 +43,8 @@ interface AppContextValue {
   refreshSettings: () => Promise<void>;
   loginLocal: (emp: Employee) => Promise<void>;
   loginWithGoogle: () => Promise<void>;
+  loginWithEmail: (email: string, password: string) => Promise<void>;
+  sendPasswordReset: (email: string) => Promise<void>;
   logout: () => Promise<void>;
   notify: (text: string, type?: ToastMessage['type']) => void;
   toasts: ToastMessage[];
@@ -143,11 +148,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (isFirebaseConfigured && auth) {
           unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
             if (fbUser) {
-              const matched = await db.employees
-                .filter((e) => e.authUid === fbUser.uid || e.email === (fbUser.email || '').toLowerCase())
+              const email = (fbUser.email || '').toLowerCase();
+              let matched = await db.employees
+                .filter((e) => e.authUid === fbUser.uid || e.email === email)
                 .first();
+              if (!matched && firestore) {
+                try {
+                  const snap = await getDoc(doc(firestore, 'employees', fbUser.uid));
+                  if (snap.exists()) {
+                    const data = snap.data() as Partial<Employee>;
+                    const ts = new Date().toISOString();
+                    matched = {
+                      id: fbUser.uid,
+                      authUid: fbUser.uid,
+                      createdAt: data.createdAt || ts,
+                      updatedAt: data.updatedAt || ts,
+                      userId: data.userId || fbUser.uid,
+                      deviceId: data.deviceId || getDeviceId(),
+                      version: Number(data.version ?? 1),
+                      syncStatus: 'synced',
+                      name: data.name || fbUser.displayName || email.split('@')[0] || 'Employee',
+                      email: (data.email || email).toLowerCase(),
+                      phone: data.phone || '',
+                      role: data.role || 'CASHIER',
+                      active: data.active === true,
+                      maxDiscountPct: Number(
+                        data.maxDiscountPct ?? (data.role === 'OWNER' ? 100 : data.role === 'MANAGER' ? 30 : 10)
+                      ),
+                    };
+                    await db.employees.put(matched);
+                  }
+                } catch (err) {
+                  console.warn('Auto-restore employee lookup warning:', err);
+                }
+              }
               if (matched && matched.active) {
                 setEmployee(matched);
+                setNeedsSetup(false);
                 localStorage.setItem(SESSION_KEY, matched.id);
               }
             }
@@ -219,100 +256,139 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [lang, notify, refreshSettings]
   );
 
+  const completeFirebaseLogin = useCallback(
+    async (fbUser: FirebaseUser) => {
+      const email = (fbUser.email || '').toLowerCase();
+
+      // 1. Always check Cloud Firestore employees/{uid} first so new devices recognize cloud-configured employees
+      let matched: Employee | undefined;
+      if (firestore) {
+        try {
+          const snap = await getDoc(doc(firestore, 'employees', fbUser.uid));
+          if (snap.exists()) {
+            const data = snap.data() as Partial<Employee>;
+            const ts = new Date().toISOString();
+            matched = {
+              id: fbUser.uid,
+              authUid: fbUser.uid,
+              createdAt: data.createdAt || ts,
+              updatedAt: data.updatedAt || ts,
+              userId: data.userId || fbUser.uid,
+              deviceId: data.deviceId || getDeviceId(),
+              version: Number(data.version ?? 1),
+              syncStatus: 'synced',
+              name: data.name || fbUser.displayName || email.split('@')[0] || 'Employee',
+              email: (data.email || email).toLowerCase(),
+              phone: data.phone || '',
+              role: data.role || 'CASHIER',
+              active: data.active === true,
+              maxDiscountPct: Number(
+                data.maxDiscountPct ?? (data.role === 'OWNER' ? 100 : data.role === 'MANAGER' ? 30 : 10)
+              ),
+            };
+            await db.employees.put(matched);
+          }
+        } catch (err) {
+          console.warn('Firestore employee lookup error:', err);
+        }
+      }
+
+      // 2. Fallback to local IndexedDB employee record when offline
+      if (!matched) {
+        matched = await db.employees
+          .filter((e) => e.authUid === fbUser.uid || e.email === email)
+          .first();
+      }
+
+      if (matched) {
+        if (!matched.active) {
+          if (auth) await signOut(auth);
+          notify(translations[lang].auth.accountDisabled, 'error');
+          return;
+        }
+        await db.settings.update('store', { ownerInitialized: true }).catch(() => {});
+        await recheckSetup();
+        await loginLocal(matched);
+        void syncEngine.pullFromCloud(matched.role, fbUser.uid).then(() => syncEngine.syncPending());
+      } else {
+        notify(
+          lang === 'ar'
+            ? `لم يتم العثور على وثيقة الموظف employees/${fbUser.uid} في Firestore.`
+            : `Document employé employees/${fbUser.uid} introuvable dans Firestore.`,
+          'warning'
+        );
+        if (auth) await signOut(auth).catch(() => {});
+      }
+    },
+    [lang, loginLocal, notify, recheckSetup]
+  );
+
   const loginWithGoogle = useCallback(async () => {
     if (!isFirebaseConfigured || !auth || !googleProvider) {
       notify(translations[lang].auth.localModeHint, 'warning');
       return;
     }
 
-    let fbUser;
+    let fbUser: FirebaseUser;
     if (Capacitor.isNativePlatform()) {
-      // Native Android/iOS flow via Google Play Services / Credential Manager (no 403 disallowed_useragent)
-      const nativeRes = await FirebaseAuthentication.signInWithGoogle({
-        useCredentialManager: true,
-      });
-      const idToken = nativeRes.credential?.idToken;
-      if (!idToken) {
-        throw new Error(
-          lang === 'ar'
-            ? 'تعذّر الحصول على رمز Google. تأكد من إعداد google-services.json وSHA-1 في Firebase.'
-            : 'Impossible de récupérer le jeton Google. Vérifiez google-services.json et SHA-1.'
-        );
+      try {
+        // Native Android/iOS flow via Google Play Services / Credential Manager (no 403 disallowed_useragent)
+        const nativeRes = await FirebaseAuthentication.signInWithGoogle({
+          useCredentialManager: true,
+        });
+        const idToken = nativeRes.credential?.idToken;
+        if (!idToken) {
+          throw new Error(
+            lang === 'ar'
+              ? 'تعذّر الحصول على رمز Google. تأكد من إضافة google-services.json وSHA-1 أو استخدم الدخول بالبريد وكلمة المرور أدناه.'
+              : 'Impossible de récupérer le jeton Google. Vérifiez google-services.json et SHA-1 ou connectez-vous par e-mail ci-dessous.'
+          );
+        }
+        const credential = GoogleAuthProvider.credential(idToken);
+        const webRes = await signInWithCredential(auth, credential);
+        fbUser = webRes.user;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.toLowerCase().includes('not implemented') || msg.toLowerCase().includes('firebaseapp')) {
+          throw new Error(
+            lang === 'ar'
+              ? 'الدخول الأصلي بـ Google ينتظر إضافة ملف google-services.json في البناء القادم. يمكنك الدخول الآن بالبريد وكلمة المرور.'
+              : 'Google Sign-In natif nécessite google-services.json dans le prochain build. Connectez-vous par e-mail.'
+          );
+        }
+        throw err;
       }
-      const credential = GoogleAuthProvider.credential(idToken);
-      const webRes = await signInWithCredential(auth, credential);
-      fbUser = webRes.user;
     } else {
       const result = await signInWithPopup(auth, googleProvider);
       fbUser = result.user;
     }
 
-    const email = (fbUser.email || '').toLowerCase();
+    await completeFirebaseLogin(fbUser);
+  }, [completeFirebaseLogin, lang, notify]);
 
-    // 1. Always check Cloud Firestore employees/{uid} first so new devices recognize cloud-configured employees
-    let matched: Employee | undefined;
-    if (firestore) {
-      try {
-        const snap = await getDoc(doc(firestore, 'employees', fbUser.uid));
-        if (snap.exists()) {
-          const data = snap.data() as Partial<Employee>;
-          const ts = new Date().toISOString();
-          matched = {
-            id: fbUser.uid,
-            authUid: fbUser.uid,
-            createdAt: data.createdAt || ts,
-            updatedAt: data.updatedAt || ts,
-            userId: data.userId || fbUser.uid,
-            deviceId: data.deviceId || getDeviceId(),
-            version: Number(data.version ?? 1),
-            syncStatus: 'synced',
-            name: data.name || fbUser.displayName || email.split('@')[0] || 'Employee',
-            email: (data.email || email).toLowerCase(),
-            phone: data.phone || '',
-            role: data.role || 'CASHIER',
-            active: data.active === true,
-            maxDiscountPct: Number(data.maxDiscountPct ?? (data.role === 'OWNER' ? 100 : data.role === 'MANAGER' ? 30 : 10)),
-          };
-          await db.employees.put(matched);
-        }
-      } catch (err) {
-        console.warn('Firestore employee lookup error:', err);
-      }
-    }
-
-    // 2. Fallback to local IndexedDB employee record when offline
-    if (!matched) {
-      matched = await db.employees
-        .filter((e) => e.authUid === fbUser.uid || e.email === email)
-        .first();
-    }
-
-    if (matched) {
-      if (!matched.active) {
-        await signOut(auth);
-        notify(translations[lang].auth.accountDisabled, 'error');
+  const loginWithEmail = useCallback(
+    async (email: string, password: string) => {
+      if (!isFirebaseConfigured || !auth) {
+        notify(translations[lang].auth.localModeHint, 'warning');
         return;
       }
-      await db.settings.update('store', { ownerInitialized: true }).catch(() => {});
-      await recheckSetup();
-      await loginLocal(matched);
-      void syncEngine.pullFromCloud(matched.role, fbUser.uid).then(() => syncEngine.syncPending());
-    } else {
-      const count = await db.employees.count();
-      if (count === 0) {
-        notify(
-          lang === 'ar'
-            ? `لم يتم العثور على وثيقة الموظف employees/${fbUser.uid} في Firestore بعد.`
-            : `Document employé employees/${fbUser.uid} introuvable dans Firestore.`,
-          'warning'
-        );
-        setNeedsSetup(true);
-      } else {
-        notify(translations[lang].auth.accountDisabled, 'error');
-        await signOut(auth);
+      const res = await signInWithEmailAndPassword(auth, email.trim(), password);
+      await completeFirebaseLogin(res.user);
+    },
+    [completeFirebaseLogin, lang, notify]
+  );
+
+  const sendPasswordReset = useCallback(
+    async (email: string) => {
+      if (!isFirebaseConfigured || !auth) {
+        notify(translations[lang].auth.localModeHint, 'warning');
+        return;
       }
-    }
-  }, [lang, loginLocal, notify, recheckSetup]);
+      await sendPasswordResetEmail(auth, email.trim());
+      notify(translations[lang].auth.resetEmailSent, 'success');
+    },
+    [lang, notify]
+  );
 
   const logout = useCallback(async () => {
     if (employee) {
@@ -367,6 +443,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     refreshSettings,
     loginLocal,
     loginWithGoogle,
+    loginWithEmail,
+    sendPasswordReset,
     logout,
     notify,
     toasts,
