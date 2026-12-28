@@ -10,6 +10,7 @@ import {
   createOrUpdateEmployee,
   createPurchase,
   deleteCategory,
+  deleteCustomer,
   deleteDeliveryOrder,
   deleteSupplier,
   getSupplierLinkedCounts,
@@ -860,5 +861,46 @@ describe("D'alli luxe — 10 Real Store Scenarios", () => {
     expect(sale.itemsSummary).toBe('فستان عنابي L + شال ذهبي + حقيبة صغيرة');
     const summary = await computeFinancialSummary(todayISO(), todayISO());
     expect(summary.totalRevenue).toBe(7500);
+  });
+
+  it('Customers: OWNER can delete customers (including those with debt) and syncs DELETE; non-owners blocked', async () => {
+    const managerEmp = await createOrUpdateEmployee(owner, {
+      name: 'آمنة مديرة',
+      email: 'amna@dalliluxe.dz',
+      phone: '0663112233',
+      role: 'MANAGER',
+      active: true,
+      maxDiscountPct: 30,
+    });
+    const manager: Actor = { id: managerEmp.id, name: managerEmp.name, role: 'MANAGER', maxDiscountPct: 30 };
+
+    const cust = await saveCustomer(owner, {
+      name: 'زبونة تجريبية',
+      phone: '0550998877',
+      address: 'Algiers',
+      notes: 'Demo debt',
+    });
+    await db.customers.update(cust.id, { totalDebt: 4500 });
+
+    // Non-owners cannot delete customers
+    await expect(deleteCustomer(cashier, cust.id)).rejects.toThrow('UNAUTHORIZED');
+    await expect(deleteCustomer(manager, cust.id)).rejects.toThrow('UNAUTHORIZED');
+    expect(await db.customers.get(cust.id)).toBeDefined();
+
+    // Owner deletes customer even with debt, enqueues DELETE, logs audit
+    await deleteCustomer(owner, cust.id);
+    expect(await db.customers.get(cust.id)).toBeUndefined();
+    const deleteQueue = await db.syncQueue
+      .where('docId')
+      .equals(cust.id)
+      .filter((q) => q.collection === 'customers' && q.operation === 'DELETE')
+      .toArray();
+    expect(deleteQueue.length).toBe(1);
+    const logs = await db.auditLogs
+      .where('relatedId')
+      .equals(cust.id)
+      .filter((l) => l.action === 'CUSTOMER_DELETED')
+      .toArray();
+    expect(logs.length).toBe(1);
   });
 });

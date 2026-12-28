@@ -607,7 +607,10 @@ class OfflineSyncEngine {
         const snap = await getDocs(collection(firestore, colName));
         const remoteIds = new Set<string>();
         const trackDeletes =
-          colName === 'suppliers' || colName === 'categories' || colName === 'deliveryOrders';
+          colName === 'suppliers' ||
+          colName === 'categories' ||
+          colName === 'deliveryOrders' ||
+          colName === 'customers';
         const activeColQueue = trackDeletes
           ? (await db.syncQueue.where('collection').equals(colName).toArray()).filter(
               (q) => q.status !== 'SYNCED'

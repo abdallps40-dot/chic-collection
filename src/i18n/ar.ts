@@ -352,6 +352,9 @@ export const ar = {
     paymentHistory: 'سجل الدفعات',
     purchaseHistory: 'سجل المشتريات',
     noDebt: 'لا يوجد دين مستحق',
+    deleteCustomer: 'حذف الزبونة',
+    deleteConfirm: 'هل أنت متأكد من حذف هذه الزبونة نهائياً؟ سيتم مزامنة الحذف مع السحابة.',
+    deleteDebtWarning: 'تنبيه: لدى هذه الزبونة دين مسجل قدره',
   },
   suppliers: {
     title: 'الموردون والمشتريات',
@@ -427,6 +430,7 @@ export const ar = {
       EXPENSE_REVERSED: 'عكس مصروف',
       CUSTOMER_PAYMENT: 'دفعة زبونة',
       CUSTOMER_CREATED: 'إضافة زبونة',
+      CUSTOMER_DELETED: 'حذف زبونة',
       PURCHASE_CREATED: 'تسجيل شراء',
       PURCHASE_RECEIVED: 'استلام بضاعة',
       SUPPLIER_CREATED: 'إضافة مورد',

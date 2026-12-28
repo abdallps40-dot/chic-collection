@@ -378,6 +378,7 @@ export interface AuditLog extends BaseEntity {
     | 'EXPENSE_REVERSED'
     | 'CUSTOMER_PAYMENT'
     | 'CUSTOMER_CREATED'
+    | 'CUSTOMER_DELETED'
     | 'PURCHASE_CREATED'
     | 'PURCHASE_RECEIVED'
     | 'SUPPLIER_CREATED'

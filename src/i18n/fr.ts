@@ -354,6 +354,9 @@ export const fr: Translations = {
     paymentHistory: 'Historique paiements',
     purchaseHistory: 'Historique achats',
     noDebt: 'Aucune dette en cours',
+    deleteCustomer: 'Supprimer la cliente',
+    deleteConfirm: 'Voulez-vous vraiment supprimer définitivement cette cliente ? La suppression sera synchronisée.',
+    deleteDebtWarning: 'Attention : cette cliente a une dette enregistrée de',
   },
   suppliers: {
     title: 'Fournisseurs & Achats',
@@ -429,6 +432,7 @@ export const fr: Translations = {
       EXPENSE_REVERSED: 'Dépense annulée',
       CUSTOMER_PAYMENT: 'Paiement cliente',
       CUSTOMER_CREATED: 'Cliente ajoutée',
+      CUSTOMER_DELETED: 'Cliente supprimée',
       PURCHASE_CREATED: 'Achat enregistré',
       PURCHASE_RECEIVED: 'Marchandise reçue',
       SUPPLIER_CREATED: 'Fournisseur ajouté',

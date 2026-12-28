@@ -1272,6 +1272,22 @@ export async function saveCustomer(
   return cust;
 }
 
+export async function deleteCustomer(actor: Actor, customerId: string): Promise<void> {
+  if (!hasPermission(actor.role, 'customers:delete')) throw new Error('UNAUTHORIZED');
+  const existing = await db.customers.get(customerId);
+  if (!existing) return;
+
+  await db.customers.delete(customerId);
+  await syncEngine.enqueue('customers', customerId, 'DELETE', { id: customerId }, actor.id, existing.version);
+  await logAudit(
+    actor,
+    'CUSTOMER_DELETED',
+    'customer',
+    customerId,
+    `حذف زبونة: ${existing.name}${existing.totalDebt > 0 ? ` (دين سابق: ${existing.totalDebt} دج)` : ''}`
+  );
+}
+
 // ─── Expenses ────────────────────────────────────────────────────────────────
 
 export async function createExpense(
