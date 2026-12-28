@@ -45,6 +45,8 @@ export const DashboardPage: React.FC = () => {
   const allSales = useLiveQuery(() => db.sales.orderBy('createdAt').reverse().toArray(), []) || [];
   const allSaleItems = useLiveQuery(() => db.saleItems.toArray(), []) || [];
   const allExpenses = useLiveQuery(() => db.expenses.orderBy('date').reverse().toArray(), []) || [];
+  const pendingDeliveriesCount =
+    useLiveQuery(() => db.deliveryOrders.where('status').equals('SENT').count(), []) || 0;
   const lowStockVariants = useLiveQuery(
     () =>
       db.productVariants
@@ -122,17 +124,31 @@ export const DashboardPage: React.FC = () => {
           </p>
           <h2 className="text-xl sm:text-2xl font-bold mt-0.5">{t.dashboard.title}</h2>
         </div>
-        <button
-          onClick={() => setActivePage('pos')}
-          className="btn-gold px-5 py-2.5 text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
-        >
-          <ShoppingBag className="w-4 h-4" />
-          <span>{t.dashboard.newSale}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setActivePage('deliveries')}
+            className="btn-ghost px-4 py-2.5 text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <Package className="w-4 h-4 text-[#C6A46C]" />
+            <span>{t.deliveries.title}</span>
+            {pendingDeliveriesCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-[#C6A46C]/20 text-[#8A6A32] dark:text-[#E5C994] tabular-nums">
+                {pendingDeliveriesCount}
+              </span>
+            )}
+          </button>
+          <button
+            onClick={() => setActivePage('pos')}
+            className="btn-gold px-5 py-2.5 text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <ShoppingBag className="w-4 h-4" />
+            <span>{t.dashboard.newSale}</span>
+          </button>
+        </div>
       </div>
 
       {/* Quick Actions Bar */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         <button
           onClick={() => setActivePage('pos')}
           className="card-luxury p-3 flex items-center gap-2.5 hover:border-[#C6A46C] text-start cursor-pointer"
@@ -141,6 +157,23 @@ export const DashboardPage: React.FC = () => {
             <ShoppingBag className="w-4 h-4" />
           </div>
           <span className="text-xs font-bold">{t.dashboard.newSale}</span>
+        </button>
+
+        <button
+          onClick={() => setActivePage('deliveries')}
+          className="card-luxury p-3 flex items-center gap-2.5 hover:border-[#C6A46C] text-start cursor-pointer border-[#C6A46C]/40"
+        >
+          <div className="w-9 h-9 rounded-xl bg-[#C6A46C]/20 text-[#8A6A32] flex items-center justify-center shrink-0">
+            <Package className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <span className="text-xs font-bold block truncate">{t.deliveries.title}</span>
+            {pendingDeliveriesCount > 0 && (
+              <span className="text-[10px] text-[#8A6A32] dark:text-[#E5C994] font-semibold tabular-nums">
+                {pendingDeliveriesCount} {t.deliveries.kpiSent}
+              </span>
+            )}
+          </div>
         </button>
 
         {canManageProducts && (

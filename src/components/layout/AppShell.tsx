@@ -35,8 +35,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', labelKey: 'dashboard', icon: LayoutDashboard, primaryMobile: true },
   { id: 'pos', labelKey: 'pos', icon: ShoppingBag, primaryMobile: true },
   { id: 'products', labelKey: 'products', icon: Shirt, primaryMobile: true },
-  { id: 'deliveries', labelKey: 'deliveries', icon: Package },
-  { id: 'sales', labelKey: 'sales', icon: Receipt, primaryMobile: true },
+  { id: 'deliveries', labelKey: 'deliveries', icon: Package, primaryMobile: true },
+  { id: 'sales', labelKey: 'sales', icon: Receipt },
   { id: 'customers', labelKey: 'customers', icon: Users },
   { id: 'suppliers', labelKey: 'suppliers', icon: Truck },
   { id: 'expenses', labelKey: 'expenses', icon: Wallet },
@@ -205,8 +205,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                     ? 'Caisse'
                     : item.id === 'products'
                       ? 'Stock'
-                      : 'Ventes'
-                : t.nav[item.labelKey].split(' ')[0];
+                      : item.id === 'deliveries'
+                        ? 'Colis'
+                        : 'Ventes'
+                : item.id === 'deliveries'
+                  ? 'التوصيل'
+                  : t.nav[item.labelKey].split(' ')[0];
             return (
               <button
                 key={item.id}

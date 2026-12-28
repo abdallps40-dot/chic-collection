@@ -3,6 +3,7 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import {
   CheckCircle2,
   Minus,
+  Package,
   Plus,
   QrCode,
   Search,
@@ -24,7 +25,7 @@ import { ReceiptModal } from '@/components/ui/ReceiptModal';
 import { QrScannerModal } from '@/components/ui/QrScannerModal';
 
 export const PosPage: React.FC = () => {
-  const { actor, employee, lang, t, notify, sync } = useApp();
+  const { actor, employee, lang, t, notify, sync, setActivePage } = useApp();
 
   const products = useLiveQuery(
     () => db.products.filter((p) => p.active && !p.deleted).toArray(),
@@ -505,6 +506,20 @@ export const PosPage: React.FC = () => {
           <span>{t.pos.offlineBanner}</span>
         </div>
       )}
+
+      <div className="flex items-center justify-between gap-2 rounded-2xl bg-[#C6A46C]/10 border border-[#C6A46C]/30 px-3.5 py-2">
+        <div className="flex items-center gap-2 text-xs font-semibold min-w-0">
+          <Package className="w-4 h-4 text-[#C6A46C] shrink-0" />
+          <span className="truncate">{t.deliveries.title}</span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setActivePage('deliveries')}
+          className="px-3 py-1.5 rounded-xl bg-[#171717] text-[#F6F4F0] text-[11px] font-bold shrink-0 cursor-pointer"
+        >
+          {t.deliveries.newOrder}
+        </button>
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Product Selection Grid */}
