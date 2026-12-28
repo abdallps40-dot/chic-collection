@@ -293,15 +293,19 @@ export async function createOrUpdateEmployee(
 
 export async function saveCategory(
   actor: Actor,
-  data: { id?: string; nameAr: string; nameFr: string; sortOrder?: number }
+  data: { id?: string; nameAr: string; nameFr?: string; sortOrder?: number }
 ): Promise<Category> {
   if (!hasPermission(actor.role, 'products:manage')) throw new Error('UNAUTHORIZED');
+  const cleanAr = data.nameAr.trim();
+  const cleanFr = (data.nameFr ?? '').trim() || cleanAr;
+  if (!cleanAr) throw new Error('CATEGORY_NAME_REQUIRED');
+
   const existing = data.id ? await db.categories.get(data.id) : undefined;
   const cat: Category = existing
     ? {
         ...existing,
-        nameAr: data.nameAr.trim(),
-        nameFr: data.nameFr.trim() || data.nameAr.trim(),
+        nameAr: cleanAr,
+        nameFr: cleanFr,
         sortOrder: data.sortOrder ?? existing.sortOrder,
         updatedAt: nowISO(),
         userId: actor.id,
@@ -310,8 +314,8 @@ export async function saveCategory(
       }
     : {
         ...baseMeta(actor),
-        nameAr: data.nameAr.trim(),
-        nameFr: data.nameFr.trim() || data.nameAr.trim(),
+        nameAr: cleanAr,
+        nameFr: cleanFr,
         sortOrder: data.sortOrder ?? (await db.categories.count()) + 1,
       };
   await db.categories.put(cat);
@@ -324,6 +328,22 @@ export async function saveCategory(
     existing?.version
   );
   return cat;
+}
+
+export async function deleteCategory(actor: Actor, categoryId: string): Promise<void> {
+  if (!hasPermission(actor.role, 'products:delete')) throw new Error('UNAUTHORIZED');
+  const existing = await db.categories.get(categoryId);
+  if (!existing) return;
+
+  const usedCount = await db.products
+    .filter((p) => p.categoryId === categoryId && !p.deleted)
+    .count();
+  if (usedCount > 0) {
+    throw new Error('CATEGORY_IN_USE');
+  }
+
+  await db.categories.delete(categoryId);
+  await syncEngine.enqueue('categories', categoryId, 'DELETE', { id: categoryId }, actor.id, existing.version);
 }
 
 // ─── Products & Variants ─────────────────────────────────────────────────────

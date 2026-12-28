@@ -4,9 +4,11 @@ import {
   ArrowUpDown,
   Download,
   Edit2,
+  FolderPlus,
   History,
   ImagePlus,
   Plus,
+  QrCode,
   Search,
   Shirt,
   Trash2,
@@ -15,7 +17,9 @@ import {
 import { db } from '@/db/schema';
 import {
   adjustVariantStock,
+  deleteCategory,
   deleteProduct,
+  saveCategory,
   saveProductWithVariants,
   type VariantInput,
 } from '@/db/operations';
@@ -26,10 +30,11 @@ import { calcMargin, formatDZD } from '@/lib/money';
 import { exportInventoryExcel } from '@/lib/export';
 import { generateBarcode, generateId, generateSku } from '@/lib/ids';
 import { compressImageToDataUrl, formatDateTime } from '@/lib/utils';
-import { SIZES, type Product, type ProductVariant, type SizeOption } from '@/types';
+import { SIZES, type Category, type Product, type ProductVariant, type SizeOption } from '@/types';
 import { Badge } from '@/components/ui/StatCard';
 import { Modal } from '@/components/ui/Modal';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import { QrScannerModal } from '@/components/ui/QrScannerModal';
 
 export const ProductsPage: React.FC = () => {
   const { actor, employee, lang, t, notify } = useApp();
@@ -64,6 +69,17 @@ export const ProductsPage: React.FC = () => {
   const [adjustQty, setAdjustQty] = useState('0');
   const [adjustReason, setAdjustReason] = useState('');
   const [historyProductId, setHistoryProductId] = useState<string | null>(null);
+
+  // Quick Category Manager State
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false);
+  const [editingCategory, setEditingCategory] = useState<Category | null>(null);
+  const [catNameAr, setCatNameAr] = useState('');
+  const [catNameFr, setCatNameFr] = useState('');
+  const [savingCategory, setSavingCategory] = useState(false);
+  const [deleteCatTarget, setDeleteCatTarget] = useState<Category | null>(null);
+
+  // QR / Barcode Scanner State
+  const [scannerMode, setScannerMode] = useState<'search' | 'barcode' | null>(null);
 
   const movements = useLiveQuery(
     async () =>
@@ -307,6 +323,68 @@ export const ProductsPage: React.FC = () => {
     }
   };
 
+  const openCategoryManager = () => {
+    setEditingCategory(null);
+    setCatNameAr('');
+    setCatNameFr('');
+    setCategoryModalOpen(true);
+  };
+
+  const handleSaveCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor || !catNameAr.trim()) return;
+    setSavingCategory(true);
+    try {
+      const saved = await saveCategory(actor, {
+        id: editingCategory?.id,
+        nameAr: catNameAr,
+        nameFr: catNameFr,
+      });
+      // Automatically select the new/edited category inside the open Product modal
+      if (modalOpen) {
+        setCategoryId(saved.id);
+      }
+      setEditingCategory(null);
+      setCatNameAr('');
+      setCatNameFr('');
+      notify(t.common.success, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      notify(msg === 'UNAUTHORIZED' ? t.common.unauthorized : msg, 'error');
+    } finally {
+      setSavingCategory(false);
+    }
+  };
+
+  const handleConfirmDeleteCategory = async () => {
+    if (!actor || !deleteCatTarget) return;
+    try {
+      await deleteCategory(actor, deleteCatTarget.id);
+      if (categoryId === deleteCatTarget.id) setCategoryId('');
+      if (catFilter === deleteCatTarget.id) setCatFilter('ALL');
+      notify(t.common.success, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : t.common.error;
+      if (msg === 'CATEGORY_IN_USE') {
+        notify(t.products.categoryInUse, 'warning');
+      } else {
+        notify(msg === 'UNAUTHORIZED' ? t.common.unauthorized : msg, 'error');
+      }
+    } finally {
+      setDeleteCatTarget(null);
+    }
+  };
+
+  const handleProductScan = (codeValue: string) => {
+    if (scannerMode === 'barcode') {
+      setBarcode(codeValue);
+      notify(codeValue, 'success');
+    } else if (scannerMode === 'search') {
+      setSearch(codeValue);
+      notify(codeValue, 'info');
+    }
+  };
+
   const liveMargin = calcMargin(Number(purchasePrice) || 0, Number(sellingPrice) || 0);
 
   return (
@@ -327,6 +405,14 @@ export const ProductsPage: React.FC = () => {
           </button>
           {canManage && (
             <>
+              <button
+                type="button"
+                onClick={openCategoryManager}
+                className="btn-ghost px-3 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <FolderPlus className="w-3.5 h-3.5 text-[#C6A46C]" />
+                {t.products.manageCategories}
+              </button>
               <button
                 onClick={() => importRef.current?.click()}
                 className="btn-ghost px-3 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer"
@@ -350,14 +436,25 @@ export const ProductsPage: React.FC = () => {
 
       {/* Filters */}
       <div className="card-luxury p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <div className="relative">
-          <Search className="w-4 h-4 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3" />
-          <input
-            className="input-luxury ps-9 py-2 text-xs"
-            placeholder={t.common.search}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-          />
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3" />
+            <input
+              className="input-luxury ps-9 py-2 text-xs"
+              placeholder={t.common.search}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => setScannerMode('search')}
+            className="btn-ghost h-[34px] px-2.5 shrink-0 inline-flex items-center justify-center cursor-pointer"
+            title={t.products.scanCode}
+            aria-label={t.products.scanCode}
+          >
+            <QrCode className="w-4 h-4 text-[#C6A46C]" />
+          </button>
         </div>
         <select
           className="input-luxury py-2 text-xs"
@@ -574,16 +671,47 @@ export const ProductsPage: React.FC = () => {
               <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
                 {t.products.barcode}
               </label>
-              <input className="input-luxury tabular-nums" value={barcode} onChange={(e) => setBarcode(e.target.value)} />
+              <div className="flex items-center gap-1.5">
+                <input
+                  dir="ltr"
+                  className="input-luxury tabular-nums ltr-nums text-start flex-1"
+                  value={barcode}
+                  onChange={(e) => setBarcode(e.target.value)}
+                />
+                <button
+                  type="button"
+                  onClick={() => setScannerMode('barcode')}
+                  className="btn-gold h-[42px] px-3 rounded-xl shrink-0 inline-flex items-center justify-center cursor-pointer"
+                  title={t.products.scanCode}
+                  aria-label={t.products.scanCode}
+                >
+                  <QrCode className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
-                {t.products.category}
-              </label>
+              <div className="flex items-center justify-between gap-1 mb-1 min-h-[22px]">
+                <label className="block text-xs font-semibold text-[var(--text-secondary)]">
+                  {t.products.category}
+                </label>
+                {canManage && (
+                  <button
+                    type="button"
+                    onClick={openCategoryManager}
+                    className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-lg text-[11px] font-bold bg-[#C6A46C]/15 text-[#9F7F48] hover:bg-[#C6A46C]/25 transition cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    {t.common.add}
+                  </button>
+                )}
+              </div>
               <select className="input-luxury" value={categoryId} onChange={(e) => setCategoryId(e.target.value)}>
+                {categories.length === 0 && (
+                  <option value="">{t.products.noCategories}</option>
+                )}
                 {categories.map((c) => (
                   <option key={c.id} value={c.id}>
                     {lang === 'ar' ? c.nameAr : c.nameFr}
@@ -592,7 +720,7 @@ export const ProductsPage: React.FC = () => {
               </select>
             </div>
             <div>
-              <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+              <label className="flex items-center min-h-[22px] text-xs font-semibold text-[var(--text-secondary)] mb-1">
                 {t.products.supplier}
               </label>
               <select className="input-luxury" value={supplierId} onChange={(e) => setSupplierId(e.target.value)}>
@@ -856,6 +984,138 @@ export const ProductsPage: React.FC = () => {
         }}
         title={t.common.delete}
         message={t.products.deleteConfirm}
+      />
+
+      {/* Quick Category Manager Modal */}
+      <Modal
+        isOpen={categoryModalOpen}
+        onClose={() => {
+          setCategoryModalOpen(false);
+          setEditingCategory(null);
+          setCatNameAr('');
+          setCatNameFr('');
+        }}
+        title={editingCategory ? t.products.editCategory : t.products.manageCategories}
+        size="sm"
+      >
+        <div className="space-y-4">
+          <form onSubmit={handleSaveCategory} className="space-y-3">
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                {t.products.categoryNameAr} *
+              </label>
+              <input
+                className="input-luxury"
+                placeholder={t.products.categoryPlaceholder}
+                value={catNameAr}
+                onChange={(e) => setCatNameAr(e.target.value)}
+                required
+                autoFocus
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[var(--text-secondary)] mb-1">
+                {t.products.categoryNameFr}
+              </label>
+              <input
+                dir="ltr"
+                className="input-luxury text-start"
+                placeholder="Robes, Abayas..."
+                value={catNameFr}
+                onChange={(e) => setCatNameFr(e.target.value)}
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              {editingCategory && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingCategory(null);
+                    setCatNameAr('');
+                    setCatNameFr('');
+                  }}
+                  className="btn-ghost px-3 py-2 text-xs cursor-pointer"
+                >
+                  {t.common.cancel}
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={savingCategory}
+                className="btn-gold flex-1 py-2.5 text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                <Plus className="w-4 h-4" />
+                {editingCategory ? t.common.save : t.products.addCategory}
+              </button>
+            </div>
+          </form>
+
+          <div className="border-t border-[var(--border-color)] pt-3 space-y-2 max-h-60 overflow-y-auto">
+            {categories.length === 0 ? (
+              <p className="text-xs text-[var(--text-muted)] text-center py-4">{t.common.noData}</p>
+            ) : (
+              categories.map((c) => (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-[var(--bg-subtle)]/55 border border-[var(--border-color)]"
+                >
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold truncate">{c.nameAr}</div>
+                    {c.nameFr && c.nameFr !== c.nameAr && (
+                      <div className="text-[11px] text-[var(--text-muted)] truncate" dir="ltr">
+                        {c.nameFr}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCategory(c);
+                        setCatNameAr(c.nameAr);
+                        setCatNameFr(c.nameFr);
+                      }}
+                      className="p-1.5 rounded-lg hover:bg-[var(--bg-surface)] text-[#C6A46C] cursor-pointer"
+                      aria-label={t.common.edit}
+                    >
+                      <Edit2 className="w-3.5 h-3.5" />
+                    </button>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setDeleteCatTarget(c)}
+                        className="p-1.5 rounded-lg hover:bg-[#D94B4B]/12 text-[#D94B4B] cursor-pointer"
+                        aria-label={t.common.delete}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </Modal>
+
+      {/* Delete Category Confirm */}
+      <ConfirmDialog
+        isOpen={Boolean(deleteCatTarget)}
+        onClose={() => setDeleteCatTarget(null)}
+        onConfirm={handleConfirmDeleteCategory}
+        title={t.common.delete}
+        message={
+          deleteCatTarget
+            ? `${deleteCatTarget.nameAr} — ${t.products.deleteCategoryConfirm}`
+            : t.products.deleteCategoryConfirm
+        }
+      />
+
+      {/* QR & Barcode Scanner */}
+      <QrScannerModal
+        isOpen={Boolean(scannerMode)}
+        onClose={() => setScannerMode(null)}
+        onScan={handleProductScan}
       />
     </div>
   );

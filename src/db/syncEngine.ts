@@ -600,33 +600,34 @@ class OfflineSyncEngine {
       for (const colName of [...sharedCollections, ...fullSalesCollections]) {
         const snap = await getDocs(collection(firestore, colName));
         const remoteIds = new Set<string>();
-        const activeSupplierQueue =
-          colName === 'suppliers'
-            ? (await db.syncQueue.where('collection').equals('suppliers').toArray()).filter(
-                (q) => q.status !== 'SYNCED'
-              )
-            : [];
-        const activeSupplierDeleteIds = new Set(
-          activeSupplierQueue.filter((q) => q.operation === 'DELETE').map((q) => q.docId)
+        const trackDeletes = colName === 'suppliers' || colName === 'categories';
+        const activeColQueue = trackDeletes
+          ? (await db.syncQueue.where('collection').equals(colName).toArray()).filter(
+              (q) => q.status !== 'SYNCED'
+            )
+          : [];
+        const activeDeleteIds = new Set(
+          activeColQueue.filter((q) => q.operation === 'DELETE').map((q) => q.docId)
         );
         for (const docSnap of snap.docs) {
           remoteIds.add(docSnap.id);
-          if (colName === 'suppliers' && activeSupplierDeleteIds.has(docSnap.id)) {
-            continue; // Do not resurrect supplier while local DELETE awaits sync
+          if (trackDeletes && activeDeleteIds.has(docSnap.id)) {
+            continue; // Do not resurrect record while local DELETE awaits sync
           }
           await mergeDoc(colName, docSnap.id, docSnap.data());
         }
-        // Propagate remote hard deletions for suppliers cleanly without touching pending local records
-        if (colName === 'suppliers') {
-          const localSuppliers = await db.suppliers.toArray();
-          const activeQueueDocIds = new Set(activeSupplierQueue.map((q) => q.docId));
-          for (const localSup of localSuppliers) {
+        // Propagate remote hard deletions for suppliers & categories cleanly without touching pending local records
+        if (trackDeletes) {
+          const table = getTable(colName);
+          const localRecords = await table.toArray();
+          const activeQueueDocIds = new Set(activeColQueue.map((q) => q.docId));
+          for (const localRec of localRecords) {
             if (
-              localSup.syncStatus === 'synced' &&
-              !remoteIds.has(localSup.id) &&
-              !activeQueueDocIds.has(localSup.id)
+              localRec.syncStatus === 'synced' &&
+              !remoteIds.has(localRec.id) &&
+              !activeQueueDocIds.has(localRec.id)
             ) {
-              await db.suppliers.delete(localSup.id);
+              await table.delete(localRec.id);
             }
           }
         }

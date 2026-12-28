@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Minus,
   Plus,
+  QrCode,
   Search,
   Shirt,
   ShoppingBag,
@@ -20,6 +21,7 @@ import type { CartItem, PaymentEntry, PaymentMethod, Product, ProductVariant, Sa
 import { Badge } from '@/components/ui/StatCard';
 import { Modal } from '@/components/ui/Modal';
 import { ReceiptModal } from '@/components/ui/ReceiptModal';
+import { QrScannerModal } from '@/components/ui/QrScannerModal';
 
 export const PosPage: React.FC = () => {
   const { actor, employee, lang, t, notify, sync } = useApp();
@@ -55,6 +57,7 @@ export const PosPage: React.FC = () => {
   // Completed Receipt
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
   const [receiptItems, setReceiptItems] = useState<SaleItem[]>([]);
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   const variantsByProduct = useMemo(() => {
     const map = new Map<string, ProductVariant[]>();
@@ -161,6 +164,35 @@ export const PosPage: React.FC = () => {
         setSearch('');
       }
     }
+  };
+
+  const handleScannedCode = (rawCode: string) => {
+    const q = rawCode.trim().toLowerCase();
+    if (!q) return;
+
+    const exactVar = variants.find(
+      (v) => v.barcode.toLowerCase() === q || v.sku.toLowerCase() === q
+    );
+    if (exactVar) {
+      const prod = products.find((p) => p.id === exactVar.productId);
+      if (prod) {
+        addVariantToCart(prod, exactVar);
+        setSearch('');
+        return;
+      }
+    }
+
+    const exactProd = products.find(
+      (p) => p.barcode.toLowerCase() === q || p.code.toLowerCase() === q
+    );
+    if (exactProd) {
+      setSelectedProduct(exactProd);
+      setSearch('');
+      return;
+    }
+
+    setSearch(rawCode.trim());
+    notify(`${t.products.scannerNotFoundProduct}: ${rawCode.trim()}`, 'warning');
   };
 
   const updateCartQty = (variantId: string, delta: number) => {
@@ -477,17 +509,29 @@ export const PosPage: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Product Selection Grid */}
         <div className="lg:col-span-7 xl:col-span-8 space-y-3">
-          <div className="relative">
-            <Search className="w-4.5 h-4.5 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3.5" />
-            <input
-              id="pos-search-input"
-              className="input-luxury ps-10 py-3 text-sm"
-              placeholder={t.pos.searchPlaceholder}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={handleSearchKeyDown}
-              autoComplete="off"
-            />
+          <div className="flex items-center gap-2">
+            <div className="relative flex-1">
+              <Search className="w-4.5 h-4.5 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3.5" />
+              <input
+                id="pos-search-input"
+                className="input-luxury ps-10 py-3 text-sm"
+                placeholder={t.pos.searchPlaceholder}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={handleSearchKeyDown}
+                autoComplete="off"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => setScannerOpen(true)}
+              className="btn-gold h-[46px] px-3.5 rounded-xl shrink-0 inline-flex items-center justify-center gap-1.5 text-xs font-semibold cursor-pointer"
+              title={t.products.scanCode}
+              aria-label={t.products.scanCode}
+            >
+              <QrCode className="w-5 h-5" />
+              <span className="hidden sm:inline">{t.products.scanCode}</span>
+            </button>
           </div>
 
           {filteredProducts.length === 0 ? (
@@ -647,6 +691,13 @@ export const PosPage: React.FC = () => {
         onClose={() => setReceiptSale(null)}
         sale={receiptSale}
         items={receiptItems}
+      />
+
+      {/* QR & Barcode Scanner */}
+      <QrScannerModal
+        isOpen={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onScan={handleScannedCode}
       />
     </div>
   );

@@ -8,12 +8,14 @@ import {
   createExpense,
   createOrUpdateEmployee,
   createPurchase,
+  deleteCategory,
   deleteSupplier,
   getSupplierLinkedCounts,
   initializeOwnerAccount,
   processSaleReturn,
   receivePurchaseGoods,
   recordCustomerPayment,
+  saveCategory,
   saveCustomer,
   saveProductWithVariants,
   saveSupplier,
@@ -623,5 +625,55 @@ describe("D'alli luxe — 10 Real Store Scenarios", () => {
       .filter((q) => q.collection === 'suppliers' && q.operation === 'DELETE')
       .toArray();
     expect(deleteQueue.length).toBe(1);
+  });
+
+  it('Categories: quick create/edit (Arabic fallback for French), in-use guard, and OWNER-only delete sync', async () => {
+    const managerEmp = await createOrUpdateEmployee(owner, {
+      name: 'لينا مديرة',
+      email: 'lina@dalliluxe.dz',
+      phone: '0661112233',
+      role: 'MANAGER',
+      active: true,
+      maxDiscountPct: 30,
+    });
+    const manager: Actor = { id: managerEmp.id, name: managerEmp.name, role: 'MANAGER', maxDiscountPct: 30 };
+
+    // Blank Arabic name rejected
+    await expect(saveCategory(owner, { nameAr: '   ' })).rejects.toThrow('CATEGORY_NAME_REQUIRED');
+
+    // Quick create with Arabic only falls back to Arabic for nameFr
+    const cat = await saveCategory(manager, { nameAr: 'قفاطين' });
+    expect(cat.nameAr).toBe('قفاطين');
+    expect(cat.nameFr).toBe('قفاطين');
+
+    // Edit adds French name & increments version
+    const updated = await saveCategory(manager, { id: cat.id, nameAr: 'قفاطين فاخرة', nameFr: 'Caftans' });
+    expect(updated.version).toBe(2);
+    expect(updated.nameFr).toBe('Caftans');
+
+    // Category used by a product cannot be deleted
+    await saveProductWithVariants(owner, {
+      name: 'Royal Caftan',
+      code: 'CFT-01',
+      categoryId: cat.id,
+      categoryName: cat.nameAr,
+      purchasePrice: 8000,
+      sellingPrice: 15000,
+      description: '',
+      variants: [{ color: 'Gold', colorHex: '#C6A46C', size: 'M', quantity: 2 }],
+    });
+    await expect(deleteCategory(owner, cat.id)).rejects.toThrow('CATEGORY_IN_USE');
+
+    // Unused category: MANAGER blocked, OWNER deletes and enqueues DELETE
+    const unused = await saveCategory(owner, { nameAr: 'شالات' });
+    await expect(deleteCategory(manager, unused.id)).rejects.toThrow('UNAUTHORIZED');
+    await deleteCategory(owner, unused.id);
+    expect(await db.categories.get(unused.id)).toBeUndefined();
+    const q = await db.syncQueue
+      .where('docId')
+      .equals(unused.id)
+      .filter((x) => x.collection === 'categories' && x.operation === 'DELETE')
+      .toArray();
+    expect(q.length).toBe(1);
   });
 });
