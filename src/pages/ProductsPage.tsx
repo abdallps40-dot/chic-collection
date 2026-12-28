@@ -47,7 +47,10 @@ export const ProductsPage: React.FC = () => {
     []
   ) || [];
   const categories = useLiveQuery(() => db.categories.orderBy('sortOrder').toArray(), []) || [];
-  const suppliers = useLiveQuery(() => db.suppliers.toArray(), []) || [];
+  const suppliers = useLiveQuery(
+    () => db.suppliers.filter((s) => s.active !== false && !s.deleted).toArray(),
+    []
+  ) || [];
 
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('ALL');

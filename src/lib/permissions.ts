@@ -20,6 +20,7 @@ export type Permission =
   | 'customers:collect_payment'
   | 'suppliers:view'
   | 'suppliers:manage'
+  | 'suppliers:delete'
   | 'reports:view_financial'
   | 'audit:view'
   | 'employees:manage'
@@ -47,6 +48,7 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission>> = {
     'customers:collect_payment',
     'suppliers:view',
     'suppliers:manage',
+    'suppliers:delete',
     'reports:view_financial',
     'audit:view',
     'employees:manage',

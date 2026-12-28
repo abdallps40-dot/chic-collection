@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -389,6 +390,13 @@ class OfflineSyncEngine {
   private async pushToFirestore(item: SyncQueueItem): Promise<void> {
     if (!firestore) throw new Error('Cloud database not configured');
     const docRef = doc(firestore, item.collection, item.docId);
+
+    // Real hard delete sync to Cloud Firestore
+    if (item.operation === 'DELETE') {
+      await deleteDoc(docRef);
+      return;
+    }
+
     const cleanPayload = stripUndefined(item.payload);
 
     // Append-only collections use idempotent set-if-absent (never duplicate sales/movements!)
@@ -591,8 +599,36 @@ class OfflineSyncEngine {
     try {
       for (const colName of [...sharedCollections, ...fullSalesCollections]) {
         const snap = await getDocs(collection(firestore, colName));
+        const remoteIds = new Set<string>();
+        const activeSupplierQueue =
+          colName === 'suppliers'
+            ? (await db.syncQueue.where('collection').equals('suppliers').toArray()).filter(
+                (q) => q.status !== 'SYNCED'
+              )
+            : [];
+        const activeSupplierDeleteIds = new Set(
+          activeSupplierQueue.filter((q) => q.operation === 'DELETE').map((q) => q.docId)
+        );
         for (const docSnap of snap.docs) {
+          remoteIds.add(docSnap.id);
+          if (colName === 'suppliers' && activeSupplierDeleteIds.has(docSnap.id)) {
+            continue; // Do not resurrect supplier while local DELETE awaits sync
+          }
           await mergeDoc(colName, docSnap.id, docSnap.data());
+        }
+        // Propagate remote hard deletions for suppliers cleanly without touching pending local records
+        if (colName === 'suppliers') {
+          const localSuppliers = await db.suppliers.toArray();
+          const activeQueueDocIds = new Set(activeSupplierQueue.map((q) => q.docId));
+          for (const localSup of localSuppliers) {
+            if (
+              localSup.syncStatus === 'synced' &&
+              !remoteIds.has(localSup.id) &&
+              !activeQueueDocIds.has(localSup.id)
+            ) {
+              await db.suppliers.delete(localSup.id);
+            }
+          }
         }
       }
       for (const scoped of userScopedCollections) {

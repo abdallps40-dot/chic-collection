@@ -8,6 +8,8 @@ import {
   createExpense,
   createOrUpdateEmployee,
   createPurchase,
+  deleteSupplier,
+  getSupplierLinkedCounts,
   initializeOwnerAccount,
   processSaleReturn,
   receivePurchaseGoods,
@@ -15,6 +17,7 @@ import {
   saveCustomer,
   saveProductWithVariants,
   saveSupplier,
+  setSupplierActive,
   type Actor,
 } from '@/db/operations';
 import { syncEngine } from '@/db/syncEngine';
@@ -516,5 +519,109 @@ describe("D'alli luxe — 10 Real Store Scenarios", () => {
     expect(res.synced).toBe(1);
     expect(res.failed).toBe(0);
     expect((await syncEngine.getSnapshot()).badge).toBe('GREEN');
+  });
+
+  it('Suppliers: edit, delete unlinked (syncs DELETE), archive/restore linked, and enforce OWNER-only hard delete', async () => {
+    const managerEmp = await createOrUpdateEmployee(owner, {
+      name: 'سارة مديرة',
+      email: 'manager@dalliluxe.dz',
+      phone: '0660112233',
+      role: 'MANAGER',
+      active: true,
+      maxDiscountPct: 30,
+    });
+    const manager: Actor = { id: managerEmp.id, name: managerEmp.name, role: 'MANAGER', maxDiscountPct: 30 };
+
+    // 1. Create unlinked supplier
+    const s1 = await saveSupplier(owner, {
+      name: 'Atelier Oran',
+      phone: '0550111222',
+      address: 'Oran',
+      notes: 'Initial note',
+    });
+    expect(s1.active).toBe(true);
+    expect(s1.version).toBe(1);
+
+    // Simulate existing financial totals to verify edit preserves them
+    await db.suppliers.update(s1.id, { totalPurchased: 50000, totalDebt: 12000 });
+
+    // 2. Edit supplier (as MANAGER) updates fields, increments version, preserves totals, and enqueues UPDATE
+    const edited = await saveSupplier(manager, {
+      id: s1.id,
+      name: 'Atelier Oran Luxe',
+      phone: '0550999888',
+      address: 'Oran Centre',
+      notes: 'Updated note',
+    });
+    expect(edited.name).toBe('Atelier Oran Luxe');
+    expect(edited.phone).toBe('0550999888');
+    expect(edited.address).toBe('Oran Centre');
+    expect(edited.version).toBe(2);
+    expect(edited.totalPurchased).toBe(50000);
+    expect(edited.totalDebt).toBe(12000);
+
+    const editQueue = await db.syncQueue
+      .where('docId')
+      .equals(s1.id)
+      .filter((q) => q.collection === 'suppliers' && q.operation === 'UPDATE')
+      .toArray();
+    expect(editQueue.length).toBe(1);
+
+    // 3. Supplier with linked debt cannot be hard deleted
+    const linkedDebtCounts = await getSupplierLinkedCounts(s1.id);
+    expect(linkedDebtCounts.hasDebt).toBe(true);
+    expect(linkedDebtCounts.total).toBeGreaterThan(0);
+    await expect(deleteSupplier(owner, s1.id)).rejects.toThrow('SUPPLIER_HAS_LINKED_RECORDS');
+
+    // 4. Manager can archive & restore linked supplier, enqueuing UPDATE
+    const archived = await setSupplierActive(manager, s1.id, false);
+    expect(archived.active).toBe(false);
+    expect(archived.deleted).toBe(true);
+    const restored = await setSupplierActive(manager, s1.id, true);
+    expect(restored.active).toBe(true);
+    expect(restored.deleted).toBe(false);
+
+    // 5. Unlinked supplier with linked product is also blocked from hard delete
+    const s2 = await saveSupplier(owner, {
+      name: 'Boutique Setif',
+      phone: '0553222333',
+      address: 'Setif',
+      notes: '',
+    });
+    await saveProductWithVariants(owner, {
+      name: 'Linen Tunic',
+      code: 'TUN-01',
+      categoryId: 'cat-shirts',
+      categoryName: 'قمصان',
+      purchasePrice: 2000,
+      sellingPrice: 4000,
+      description: '',
+      supplierId: s2.id,
+      supplierName: s2.name,
+      variants: [{ color: 'White', colorHex: '#FFFFFF', size: 'M', quantity: 3 }],
+    });
+    const prodCounts = await getSupplierLinkedCounts(s2.id);
+    expect(prodCounts.products).toBe(1);
+    await expect(deleteSupplier(owner, s2.id)).rejects.toThrow('SUPPLIER_HAS_LINKED_RECORDS');
+
+    // 6. Clean unlinked supplier: MANAGER blocked (UNAUTHORIZED), OWNER succeeds & enqueues DELETE
+    const s3 = await saveSupplier(owner, {
+      name: 'Temp Supplier',
+      phone: '0554000111',
+      address: 'Algiers',
+      notes: '',
+    });
+    expect((await getSupplierLinkedCounts(s3.id)).total).toBe(0);
+    await expect(deleteSupplier(manager, s3.id)).rejects.toThrow('UNAUTHORIZED');
+    expect(await db.suppliers.get(s3.id)).toBeDefined();
+
+    await deleteSupplier(owner, s3.id);
+    expect(await db.suppliers.get(s3.id)).toBeUndefined();
+    const deleteQueue = await db.syncQueue
+      .where('docId')
+      .equals(s3.id)
+      .filter((q) => q.collection === 'suppliers' && q.operation === 'DELETE')
+      .toArray();
+    expect(deleteQueue.length).toBe(1);
   });
 });

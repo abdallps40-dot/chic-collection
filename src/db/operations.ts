@@ -1316,7 +1316,7 @@ export async function reverseExpense(actor: Actor, expenseId: string, reason: st
 
 export async function saveSupplier(
   actor: Actor,
-  data: { id?: string; name: string; phone: string; address: string; notes: string }
+  data: { id?: string; name: string; phone: string; address: string; notes: string; active?: boolean }
 ): Promise<Supplier> {
   if (!hasPermission(actor.role, 'suppliers:manage')) throw new Error('UNAUTHORIZED');
   const existing = data.id ? await db.suppliers.get(data.id) : undefined;
@@ -1327,6 +1327,7 @@ export async function saveSupplier(
         phone: data.phone.trim(),
         address: data.address.trim(),
         notes: data.notes.trim(),
+        active: data.active ?? (existing.active !== false),
         updatedAt: nowISO(),
         userId: actor.id,
         version: existing.version + 1,
@@ -1340,10 +1341,101 @@ export async function saveSupplier(
         notes: data.notes.trim(),
         totalDebt: 0,
         totalPurchased: 0,
+        active: data.active ?? true,
       };
   await db.suppliers.put(sup);
-  await syncEngine.enqueue('suppliers', sup.id, existing ? 'UPDATE' : 'CREATE', sup as any, actor.id, existing?.version);
+  await syncEngine.enqueue(
+    'suppliers',
+    sup.id,
+    existing ? 'UPDATE' : 'CREATE',
+    sup as any,
+    actor.id,
+    existing?.version
+  );
+  await logAudit(
+    actor,
+    existing ? 'SUPPLIER_UPDATED' : 'SUPPLIER_CREATED',
+    'supplier',
+    sup.id,
+    `${existing ? 'تعديل' : 'إضافة'} المورد: ${sup.name}`
+  );
   return sup;
+}
+
+export interface SupplierLinkedCounts {
+  products: number;
+  purchases: number;
+  payments: number;
+  hasDebt: boolean;
+  total: number;
+}
+
+export async function getSupplierLinkedCounts(supplierId: string): Promise<SupplierLinkedCounts> {
+  const [supplier, productsCount, purchasesCount, paymentsCount] = await Promise.all([
+    db.suppliers.get(supplierId),
+    db.products.filter((p) => p.supplierId === supplierId && !p.deleted).count(),
+    db.purchases.where('supplierId').equals(supplierId).count(),
+    db.payments.where('supplierId').equals(supplierId).count(),
+  ]);
+  const hasDebt = (supplier?.totalDebt ?? 0) > 0;
+  return {
+    products: productsCount,
+    purchases: purchasesCount,
+    payments: paymentsCount,
+    hasDebt,
+    total: productsCount + purchasesCount + paymentsCount + (hasDebt ? 1 : 0),
+  };
+}
+
+export async function setSupplierActive(
+  actor: Actor,
+  supplierId: string,
+  active: boolean
+): Promise<Supplier> {
+  if (!hasPermission(actor.role, 'suppliers:manage')) throw new Error('UNAUTHORIZED');
+  const existing = await db.suppliers.get(supplierId);
+  if (!existing) throw new Error('SUPPLIER_NOT_FOUND');
+
+  const updated: Supplier = {
+    ...existing,
+    active,
+    deleted: !active,
+    updatedAt: nowISO(),
+    userId: actor.id,
+    version: existing.version + 1,
+    syncStatus: 'pending',
+  };
+  await db.suppliers.put(updated);
+  await syncEngine.enqueue('suppliers', updated.id, 'UPDATE', updated as any, actor.id, existing.version);
+  await logAudit(
+    actor,
+    active ? 'SUPPLIER_UPDATED' : 'SUPPLIER_ARCHIVED',
+    'supplier',
+    updated.id,
+    `${active ? 'استعادة وتفعيل' : 'أرشفة وتعطيل'} المورد: ${updated.name}`
+  );
+  return updated;
+}
+
+export async function deleteSupplier(actor: Actor, supplierId: string): Promise<void> {
+  if (!hasPermission(actor.role, 'suppliers:delete')) throw new Error('UNAUTHORIZED');
+  const existing = await db.suppliers.get(supplierId);
+  if (!existing) return;
+
+  const linked = await getSupplierLinkedCounts(supplierId);
+  if (linked.total > 0) {
+    throw new Error('SUPPLIER_HAS_LINKED_RECORDS');
+  }
+
+  await db.suppliers.delete(supplierId);
+  await syncEngine.enqueue('suppliers', supplierId, 'DELETE', { id: supplierId }, actor.id, existing.version);
+  await logAudit(
+    actor,
+    'SUPPLIER_DELETED',
+    'supplier',
+    supplierId,
+    `حذف المورد نهائياً: ${existing.name}`
+  );
 }
 
 export interface PurchaseItemInput {

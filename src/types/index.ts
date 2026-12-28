@@ -131,6 +131,7 @@ export interface Supplier extends BaseEntity {
   notes: string;
   totalDebt: number;
   totalPurchased: number;
+  active?: boolean;
 }
 
 export interface Purchase extends BaseEntity {
@@ -318,6 +319,10 @@ export interface AuditLog extends BaseEntity {
     | 'CUSTOMER_CREATED'
     | 'PURCHASE_CREATED'
     | 'PURCHASE_RECEIVED'
+    | 'SUPPLIER_CREATED'
+    | 'SUPPLIER_UPDATED'
+    | 'SUPPLIER_ARCHIVED'
+    | 'SUPPLIER_DELETED'
     | 'SUPPLIER_PAYMENT'
     | 'EMPLOYEE_UPDATED'
     | 'SETTINGS_UPDATED'
