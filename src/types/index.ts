@@ -44,14 +44,19 @@ export type StockMovementType =
   | 'ADJUSTMENT'
   | 'INITIAL_STOCK'
   | 'DAMAGE'
-  | 'REVERSAL';
+  | 'REVERSAL'
+  | 'DELIVERY_SENT'
+  | 'DELIVERY_RETURN';
 
 export type PurchaseStatus = 'DRAFT' | 'ORDERED' | 'RECEIVED' | 'CANCELLED';
+
+export type DeliveryStatus = 'SENT' | 'DELIVERED' | 'RETURNED' | 'CANCELLED';
 
 export type PageId =
   | 'dashboard'
   | 'pos'
   | 'products'
+  | 'deliveries'
   | 'sales'
   | 'customers'
   | 'suppliers'
@@ -301,6 +306,56 @@ export interface SaleReturn extends BaseEntity {
   employeeName: string;
 }
 
+export interface DeliveryOrderItem {
+  productId: string;
+  productName: string;
+  variantId: string;
+  sku: string;
+  size: SizeOption;
+  color: string;
+  colorHex: string;
+  quantity: number;
+  unitPurchasePrice: number;
+  unitSellingPrice: number;
+  lineTotal: number;
+  lineCost: number;
+}
+
+export interface DeliveryOrder extends BaseEntity {
+  orderNumber: string;
+  status: DeliveryStatus;
+  customerName: string;
+  customerPhone: string;
+  wilayaCode: number; // 1..69
+  wilayaNameAr: string;
+  wilayaNameFr: string;
+  communeId: number;
+  communeNameAr: string;
+  communeNameFr: string;
+  address?: string;
+  deliveryCompany?: string;
+  trackingCode?: string;
+  notes?: string;
+  items: DeliveryOrderItem[];
+  subtotal: number;
+  discountAmount: number;
+  productTotal: number; // Revenue once DELIVERED (subtotal - discountAmount)
+  deliveryFee: number; // Shipping fee collected by courier (kept separate from product revenue)
+  totalCod: number; // productTotal + deliveryFee
+  totalCost: number; // COGS of dispatched items
+  totalQuantity: number;
+  employeeId: string;
+  employeeName: string;
+  sentAt: string;
+  deliveredAt?: string;
+  returnedAt?: string;
+  returnReason?: string;
+  restocked?: boolean;
+  saleId?: string;
+  invoiceNumber?: string;
+  paymentMethod?: PaymentMethod;
+}
+
 export interface AuditLog extends BaseEntity {
   employeeId: string;
   employeeName: string;
@@ -313,6 +368,10 @@ export interface AuditLog extends BaseEntity {
     | 'SALE_COMPLETED'
     | 'SALE_REVERSED'
     | 'RETURN_PROCESSED'
+    | 'DELIVERY_CREATED'
+    | 'DELIVERY_DELIVERED'
+    | 'DELIVERY_RETURNED'
+    | 'DELIVERY_CANCELLED'
     | 'EXPENSE_CREATED'
     | 'EXPENSE_REVERSED'
     | 'CUSTOMER_PAYMENT'

@@ -81,6 +81,13 @@ export function generateReturnNumber(deviceId?: string): string {
   return `RET-${dev}-${d}-${seq}`;
 }
 
+export function generateDeliveryNumber(deviceId?: string): string {
+  const dev = (deviceId || getDeviceId()).replace(/[^A-Z0-9]/gi, '').slice(-4).toUpperCase();
+  const d = compactDate();
+  const seq = String(getNextSeq(`DLV_${dev}_${d}`)).padStart(3, '0');
+  return `DLV-${dev}-${d}-${seq}`;
+}
+
 export function generateSku(productCode: string, color: string, size: string): string {
   const c = productCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || 'PRD';
   const col = color.trim().toUpperCase().replace(/[^A-Z0-9\u0600-\u06FF]/g, '').slice(0, 3) || 'CLR';

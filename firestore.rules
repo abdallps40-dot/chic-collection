@@ -238,6 +238,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // ─── Delivery Orders (Active employees manage, OWNER deletes) ─────────
+    match /deliveryOrders/{orderId} {
+      allow read: if isActiveEmployee();
+      allow create, update: if isActiveEmployee()
+        && isValidString(request.resource.data.customerName, 1, 160)
+        && isValidString(request.resource.data.customerPhone, 1, 40)
+        && validNonNegativeNumber(request.resource.data.productTotal);
+      allow delete: if isOwner();
+    }
+
     // Default deny everything else
     match /{document=**} {
       allow read, write: if false;

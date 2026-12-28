@@ -2,6 +2,7 @@ import { db, DOMAIN_TABLES, getTable } from './schema';
 import { syncEngine } from './syncEngine';
 import {
   generateBarcode,
+  generateDeliveryNumber,
   generateId,
   generateInvoiceNumber,
   generatePurchaseNumber,
@@ -17,6 +18,8 @@ import type {
   CartItem,
   Category,
   Customer,
+  DeliveryOrder,
+  DeliveryOrderItem,
   Employee,
   Expense,
   ExpenseCategory,
@@ -1710,6 +1713,503 @@ export async function paySupplier(
     `دفعة للمورد ${supplier.name}: ${amount} دج`
   );
   return payment;
+}
+
+// ─── Delivery Orders (69 Algerian Wilayas & Communes) ────────────────────────
+
+export interface CreateDeliveryOrderInput {
+  customerName: string;
+  customerPhone: string;
+  wilayaCode: number;
+  wilayaNameAr: string;
+  wilayaNameFr: string;
+  communeId: number;
+  communeNameAr: string;
+  communeNameFr: string;
+  address?: string;
+  deliveryCompany?: string;
+  trackingCode?: string;
+  notes?: string;
+  deliveryFee?: number;
+  discountAmount?: number;
+  items: Array<{
+    variantId: string;
+    quantity: number;
+    unitSellingPrice?: number;
+  }>;
+  allowNegativeOverride?: boolean;
+}
+
+export async function createDeliveryOrder(
+  actor: Actor,
+  input: CreateDeliveryOrderInput
+): Promise<DeliveryOrder> {
+  if (!hasPermission(actor.role, 'pos:sell')) throw new Error('UNAUTHORIZED');
+  const customerName = input.customerName.trim();
+  const customerPhone = input.customerPhone.trim();
+  if (!customerName || !customerPhone) throw new Error('CUSTOMER_INFO_REQUIRED');
+  if (!input.wilayaCode || !input.communeId) throw new Error('LOCATION_REQUIRED');
+  if (!input.items.length) throw new Error('EMPTY_ITEMS');
+
+  const settings = await getOrCreateSettings();
+  const canNegative =
+    input.allowNegativeOverride || (actor.role === 'OWNER' && settings.allowNegativeStock);
+
+  const ts = nowISO();
+  const orderId = generateId();
+  const orderNumber = generateDeliveryNumber();
+  const deliveryFee = Math.max(0, roundMoney(input.deliveryFee || 0));
+
+  const orderItems: DeliveryOrderItem[] = [];
+  const updatedVariants: ProductVariant[] = [];
+  const stockMovements: StockMovement[] = [];
+
+  let subtotal = 0;
+  let totalCost = 0;
+  let totalQuantity = 0;
+
+  await db.transaction(
+    'rw',
+    [db.deliveryOrders, db.products, db.productVariants, db.stockMovements],
+    async () => {
+      for (const line of input.items) {
+        const qty = Math.floor(line.quantity);
+        if (qty <= 0) continue;
+        const variant = await db.productVariants.get(line.variantId);
+        if (!variant) throw new Error('VARIANT_NOT_FOUND');
+        const product = await db.products.get(variant.productId);
+        if (!product) throw new Error('PRODUCT_NOT_FOUND');
+        if (!canNegative && variant.quantity < qty) {
+          throw new Error(`INSUFFICIENT_STOCK:${variant.productName} (${variant.color} / ${variant.size})`);
+        }
+
+        const prevQty = variant.quantity;
+        const nextQty = prevQty - qty;
+        const updatedVar: ProductVariant = {
+          ...variant,
+          quantity: nextQty,
+          updatedAt: ts,
+          userId: actor.id,
+          version: variant.version + 1,
+          syncStatus: 'pending',
+        };
+        await db.productVariants.put(updatedVar);
+        updatedVariants.push(updatedVar);
+
+        const unitSell = roundMoney(line.unitSellingPrice ?? product.sellingPrice);
+        const unitCost = roundMoney(product.purchasePrice);
+        const lineTotal = mulMoney(unitSell, qty);
+        const lineCost = mulMoney(unitCost, qty);
+
+        subtotal = addMoney(subtotal, lineTotal);
+        totalCost = addMoney(totalCost, lineCost);
+        totalQuantity += qty;
+
+        orderItems.push({
+          productId: product.id,
+          productName: product.name,
+          variantId: variant.id,
+          sku: variant.sku,
+          size: variant.size,
+          color: variant.color,
+          colorHex: variant.colorHex,
+          quantity: qty,
+          unitPurchasePrice: unitCost,
+          unitSellingPrice: unitSell,
+          lineTotal,
+          lineCost,
+        });
+
+        const movement: StockMovement = {
+          ...baseMeta(actor),
+          productId: product.id,
+          productName: product.name,
+          variantId: variant.id,
+          sku: variant.sku,
+          size: variant.size,
+          color: variant.color,
+          type: 'DELIVERY_SENT',
+          quantityDelta: -qty,
+          previousQuantity: prevQty,
+          newQuantity: nextQty,
+          relatedId: orderId,
+          relatedNumber: orderNumber,
+          reason: `إرسال طلبية توصيل ${orderNumber} — ${input.wilayaNameAr}`,
+          employeeId: actor.id,
+          employeeName: actor.name,
+        };
+        await db.stockMovements.put(movement);
+        stockMovements.push(movement);
+      }
+
+      if (orderItems.length === 0) throw new Error('EMPTY_ITEMS');
+
+      const discountAmount = Math.min(subtotal, Math.max(0, roundMoney(input.discountAmount || 0)));
+      const productTotal = Math.max(0, subMoney(subtotal, discountAmount));
+      const totalCod = addMoney(productTotal, deliveryFee);
+
+      const order: DeliveryOrder = {
+        ...baseMeta(actor),
+        id: orderId,
+        orderNumber,
+        status: 'SENT',
+        customerName,
+        customerPhone,
+        wilayaCode: input.wilayaCode,
+        wilayaNameAr: input.wilayaNameAr,
+        wilayaNameFr: input.wilayaNameFr,
+        communeId: input.communeId,
+        communeNameAr: input.communeNameAr,
+        communeNameFr: input.communeNameFr,
+        address: input.address?.trim() || undefined,
+        deliveryCompany: input.deliveryCompany?.trim() || undefined,
+        trackingCode: input.trackingCode?.trim() || undefined,
+        notes: input.notes?.trim() || undefined,
+        items: orderItems,
+        subtotal,
+        discountAmount,
+        productTotal,
+        deliveryFee,
+        totalCod,
+        totalCost,
+        totalQuantity,
+        employeeId: actor.id,
+        employeeName: actor.name,
+        sentAt: ts,
+      };
+      await db.deliveryOrders.put(order);
+    }
+  );
+
+  const saved = (await db.deliveryOrders.get(orderId))!;
+  for (const v of updatedVariants) {
+    await syncEngine.enqueue('productVariants', v.id, 'UPDATE', v as any, actor.id, v.version - 1);
+  }
+  for (const m of stockMovements) {
+    await syncEngine.enqueue('stockMovements', m.id, 'CREATE', m as any, actor.id);
+  }
+  await syncEngine.enqueue('deliveryOrders', saved.id, 'CREATE', saved as any, actor.id);
+  await logAudit(
+    actor,
+    'DELIVERY_CREATED',
+    'deliveryOrder',
+    saved.id,
+    `إرسال طلبية ${saved.orderNumber} — ${saved.customerName} (${saved.wilayaCode} ${saved.wilayaNameAr} / ${saved.communeNameAr})`
+  );
+  return saved;
+}
+
+/**
+ * Confirms delivery receipt: converts the order into an official Sale + SaleItems + Payment
+ * so it counts immediately in Sales, Dashboard, and Financial Reports WITHOUT double-deducting stock.
+ */
+export async function markDeliveryDelivered(
+  actor: Actor,
+  orderId: string,
+  paymentMethod: PaymentMethod = 'CASH'
+): Promise<{ order: DeliveryOrder; sale: Sale; items: SaleItem[]; payment: Payment }> {
+  if (!hasPermission(actor.role, 'pos:sell')) throw new Error('UNAUTHORIZED');
+  const existing = await db.deliveryOrders.get(orderId);
+  if (!existing) throw new Error('ORDER_NOT_FOUND');
+  if (existing.status !== 'SENT') throw new Error('INVALID_ORDER_STATUS');
+
+  const ts = nowISO();
+  const saleId = generateId();
+  const invoiceNumber = generateInvoiceNumber();
+  const meta = await db.syncMeta.get('global');
+  const grossProfit = subMoney(existing.productTotal, existing.totalCost);
+  const discountPct =
+    existing.subtotal > 0 ? roundMoney((existing.discountAmount / existing.subtotal) * 100) : 0;
+
+  const sale: Sale = {
+    id: saleId,
+    createdAt: ts,
+    updatedAt: ts,
+    userId: actor.id,
+    deviceId: getDeviceId(),
+    version: 1,
+    syncStatus: 'pending',
+    invoiceNumber,
+    customerName: `${existing.customerName} (${existing.wilayaCode} ${existing.wilayaNameAr})`,
+    employeeId: actor.id,
+    employeeName: actor.name,
+    subtotal: existing.subtotal,
+    discountAmount: existing.discountAmount,
+    discountPct,
+    total: existing.productTotal,
+    paidAmount: existing.productTotal,
+    remainingAmount: 0,
+    returnedAmount: 0,
+    costOfGoodsSold: existing.totalCost,
+    grossProfit,
+    totalQuantity: existing.totalQuantity,
+    itemsSummary: existing.items
+      .map((i) => `${i.productName} (${i.color}/${i.size}) ×${i.quantity}`)
+      .join('، '),
+    status: 'COMPLETED',
+    primaryPaymentMethod: paymentMethod,
+    paymentMethods: [{ method: paymentMethod, amount: existing.productTotal }],
+    notes: `توصيل ${existing.orderNumber} • ${existing.wilayaNameAr} - ${existing.communeNameAr} • ${existing.customerPhone}${existing.deliveryCompany ? ` • ${existing.deliveryCompany}` : ''}`,
+    madeOffline: !syncEngine.isOnline(),
+    originalStockTimestamp: meta?.stockSnapshotAt ?? undefined,
+  };
+
+  const saleItems: SaleItem[] = existing.items.map((item) => ({
+    id: generateId(),
+    createdAt: ts,
+    updatedAt: ts,
+    userId: actor.id,
+    deviceId: getDeviceId(),
+    version: 1,
+    syncStatus: 'pending',
+    saleId,
+    invoiceNumber,
+    productId: item.productId,
+    productName: item.productName,
+    variantId: item.variantId,
+    sku: item.sku,
+    size: item.size,
+    color: item.color,
+    colorHex: item.colorHex,
+    quantity: item.quantity,
+    returnedQuantity: 0,
+    unitPurchasePrice: item.unitPurchasePrice,
+    unitSellingPrice: item.unitSellingPrice,
+    lineTotal: item.lineTotal,
+    lineCost: item.lineCost,
+    lineProfit: subMoney(item.lineTotal, item.lineCost),
+  }));
+
+  const payment: Payment = {
+    id: generateId(),
+    createdAt: ts,
+    updatedAt: ts,
+    userId: actor.id,
+    deviceId: getDeviceId(),
+    version: 1,
+    syncStatus: 'pending',
+    transactionType: 'SALE',
+    relatedId: saleId,
+    relatedNumber: invoiceNumber,
+    customerName: existing.customerName,
+    amount: existing.productTotal,
+    method: paymentMethod,
+    employeeId: actor.id,
+    employeeName: actor.name,
+    notes: `تحصيل طلبية توصيل ${existing.orderNumber}`,
+    date: todayISO(),
+  };
+
+  const updatedOrder: DeliveryOrder = {
+    ...existing,
+    status: 'DELIVERED',
+    deliveredAt: ts,
+    saleId,
+    invoiceNumber,
+    paymentMethod,
+    updatedAt: ts,
+    userId: actor.id,
+    version: existing.version + 1,
+    syncStatus: 'pending',
+  };
+
+  await db.transaction(
+    'rw',
+    [db.deliveryOrders, db.sales, db.saleItems, db.payments],
+    async () => {
+      await db.sales.put(sale);
+      for (const si of saleItems) await db.saleItems.put(si);
+      await db.payments.put(payment);
+      await db.deliveryOrders.put(updatedOrder);
+    }
+  );
+
+  await syncEngine.enqueue('sales', sale.id, 'CREATE', sale as any, actor.id);
+  for (const si of saleItems) {
+    await syncEngine.enqueue('saleItems', si.id, 'CREATE', si as any, actor.id);
+  }
+  await syncEngine.enqueue('payments', payment.id, 'CREATE', payment as any, actor.id);
+  await syncEngine.enqueue('deliveryOrders', updatedOrder.id, 'UPDATE', updatedOrder as any, actor.id, existing.version);
+  await logAudit(
+    actor,
+    'DELIVERY_DELIVERED',
+    'deliveryOrder',
+    updatedOrder.id,
+    `استلام طلبية ${updatedOrder.orderNumber} وتحويلها لفاتورة مبيع ${invoiceNumber} — ${existing.productTotal} دج`
+  );
+
+  return { order: updatedOrder, sale, items: saleItems, payment };
+}
+
+/**
+ * Marks a delivery order as NOT RECEIVED / RETURNED (روتور).
+ * Does NOT count as revenue/profit, and restores variant stock when restock !== false.
+ */
+export async function markDeliveryReturned(
+  actor: Actor,
+  orderId: string,
+  options: { reason?: string; restock?: boolean } = {}
+): Promise<DeliveryOrder> {
+  if (!hasPermission(actor.role, 'pos:sell')) throw new Error('UNAUTHORIZED');
+  const existing = await db.deliveryOrders.get(orderId);
+  if (!existing) throw new Error('ORDER_NOT_FOUND');
+  if (existing.status !== 'SENT') throw new Error('INVALID_ORDER_STATUS');
+
+  const restock = options.restock !== false;
+  const ts = nowISO();
+  const updatedVariants: ProductVariant[] = [];
+  const stockMovements: StockMovement[] = [];
+
+  await db.transaction(
+    'rw',
+    [db.deliveryOrders, db.productVariants, db.stockMovements],
+    async () => {
+      if (restock) {
+        for (const item of existing.items) {
+          const variant = await db.productVariants.get(item.variantId);
+          if (!variant) continue;
+          const prevQty = variant.quantity;
+          const nextQty = prevQty + item.quantity;
+          const updatedVar: ProductVariant = {
+            ...variant,
+            quantity: nextQty,
+            updatedAt: ts,
+            userId: actor.id,
+            version: variant.version + 1,
+            syncStatus: 'pending',
+          };
+          await db.productVariants.put(updatedVar);
+          updatedVariants.push(updatedVar);
+
+          const movement: StockMovement = {
+            ...baseMeta(actor),
+            productId: item.productId,
+            productName: item.productName,
+            variantId: variant.id,
+            sku: variant.sku,
+            size: variant.size,
+            color: variant.color,
+            type: 'DELIVERY_RETURN',
+            quantityDelta: item.quantity,
+            previousQuantity: prevQty,
+            newQuantity: nextQty,
+            relatedId: existing.id,
+            relatedNumber: existing.orderNumber,
+            reason: `روتور توصيل ${existing.orderNumber}${options.reason ? ` (${options.reason})` : ''}`,
+            employeeId: actor.id,
+            employeeName: actor.name,
+          };
+          await db.stockMovements.put(movement);
+          stockMovements.push(movement);
+        }
+      }
+
+      const updated: DeliveryOrder = {
+        ...existing,
+        status: 'RETURNED',
+        returnedAt: ts,
+        returnReason: options.reason?.trim() || 'عدم الاستلام',
+        restocked: restock,
+        updatedAt: ts,
+        userId: actor.id,
+        version: existing.version + 1,
+        syncStatus: 'pending',
+      };
+      await db.deliveryOrders.put(updated);
+    }
+  );
+
+  const saved = (await db.deliveryOrders.get(orderId))!;
+  for (const v of updatedVariants) {
+    await syncEngine.enqueue('productVariants', v.id, 'UPDATE', v as any, actor.id, v.version - 1);
+  }
+  for (const m of stockMovements) {
+    await syncEngine.enqueue('stockMovements', m.id, 'CREATE', m as any, actor.id);
+  }
+  await syncEngine.enqueue('deliveryOrders', saved.id, 'UPDATE', saved as any, actor.id, existing.version);
+  await logAudit(
+    actor,
+    'DELIVERY_RETURNED',
+    'deliveryOrder',
+    saved.id,
+    `روتور طلبية ${saved.orderNumber} — ${saved.customerName} (${restock ? 'أُعيد للمخزون' : 'بدون إعادة للمخزون'})`
+  );
+  return saved;
+}
+
+export async function deleteDeliveryOrder(actor: Actor, orderId: string): Promise<void> {
+  if (!hasPermission(actor.role, 'products:delete')) throw new Error('UNAUTHORIZED');
+  const existing = await db.deliveryOrders.get(orderId);
+  if (!existing) return;
+  if (existing.status === 'DELIVERED') {
+    throw new Error('DELIVERED_ORDER_IMMUTABLE');
+  }
+
+  const ts = nowISO();
+  const updatedVariants: ProductVariant[] = [];
+  const stockMovements: StockMovement[] = [];
+
+  await db.transaction(
+    'rw',
+    [db.deliveryOrders, db.productVariants, db.stockMovements],
+    async () => {
+      if (existing.status === 'SENT') {
+        for (const item of existing.items) {
+          const variant = await db.productVariants.get(item.variantId);
+          if (!variant) continue;
+          const prevQty = variant.quantity;
+          const nextQty = prevQty + item.quantity;
+          const updatedVar: ProductVariant = {
+            ...variant,
+            quantity: nextQty,
+            updatedAt: ts,
+            userId: actor.id,
+            version: variant.version + 1,
+            syncStatus: 'pending',
+          };
+          await db.productVariants.put(updatedVar);
+          updatedVariants.push(updatedVar);
+
+          const movement: StockMovement = {
+            ...baseMeta(actor),
+            productId: item.productId,
+            productName: item.productName,
+            variantId: variant.id,
+            sku: variant.sku,
+            size: variant.size,
+            color: variant.color,
+            type: 'REVERSAL',
+            quantityDelta: item.quantity,
+            previousQuantity: prevQty,
+            newQuantity: nextQty,
+            relatedId: existing.id,
+            relatedNumber: existing.orderNumber,
+            reason: `إلغاء وحذف طلبية توصيل ${existing.orderNumber}`,
+            employeeId: actor.id,
+            employeeName: actor.name,
+          };
+          await db.stockMovements.put(movement);
+          stockMovements.push(movement);
+        }
+      }
+      await db.deliveryOrders.delete(orderId);
+    }
+  );
+
+  for (const v of updatedVariants) {
+    await syncEngine.enqueue('productVariants', v.id, 'UPDATE', v as any, actor.id, v.version - 1);
+  }
+  for (const m of stockMovements) {
+    await syncEngine.enqueue('stockMovements', m.id, 'CREATE', m as any, actor.id);
+  }
+  await syncEngine.enqueue('deliveryOrders', orderId, 'DELETE', { id: orderId }, actor.id, existing.version);
+  await logAudit(
+    actor,
+    'DELIVERY_CANCELLED',
+    'deliveryOrder',
+    orderId,
+    `حذف طلبية توصيل ${existing.orderNumber}`
+  );
 }
 
 // ─── Financial Aggregation Engine ────────────────────────────────────────────

@@ -30,6 +30,7 @@ const VERSIONED_MUTABLE_COLLECTIONS = new Set<string>([
   'productVariants',
   'customers',
   'suppliers',
+  'deliveryOrders',
   'settings',
   'employees',
   'categories',
@@ -547,6 +548,7 @@ class OfflineSyncEngine {
       'products',
       'productVariants',
       'customers',
+      'deliveryOrders',
       'stockMovements',
       'settings',
     ];
@@ -600,7 +602,8 @@ class OfflineSyncEngine {
       for (const colName of [...sharedCollections, ...fullSalesCollections]) {
         const snap = await getDocs(collection(firestore, colName));
         const remoteIds = new Set<string>();
-        const trackDeletes = colName === 'suppliers' || colName === 'categories';
+        const trackDeletes =
+          colName === 'suppliers' || colName === 'categories' || colName === 'deliveryOrders';
         const activeColQueue = trackDeletes
           ? (await db.syncQueue.where('collection').equals(colName).toArray()).filter(
               (q) => q.status !== 'SYNCED'

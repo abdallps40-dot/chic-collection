@@ -5,13 +5,17 @@ import {
   clearAllLocalData,
   completeSale,
   computeFinancialSummary,
+  createDeliveryOrder,
   createExpense,
   createOrUpdateEmployee,
   createPurchase,
   deleteCategory,
+  deleteDeliveryOrder,
   deleteSupplier,
   getSupplierLinkedCounts,
   initializeOwnerAccount,
+  markDeliveryDelivered,
+  markDeliveryReturned,
   processSaleReturn,
   receivePurchaseGoods,
   recordCustomerPayment,
@@ -22,6 +26,7 @@ import {
   setSupplierActive,
   type Actor,
 } from '@/db/operations';
+import { ALGERIA_COMMUNES, ALGERIA_WILAYAS, getCommunesByWilaya } from '@/data/algeria69';
 import { syncEngine } from '@/db/syncEngine';
 import { canAccessPage, hasPermission } from '@/lib/permissions';
 import { setTestDeviceId } from '@/lib/ids';
@@ -675,5 +680,117 @@ describe("D'alli luxe — 10 Real Store Scenarios", () => {
       .filter((x) => x.collection === 'categories' && x.operation === 'DELETE')
       .toArray();
     expect(q.length).toBe(1);
+  });
+
+  it('Deliveries: 69 wilayas & 1541 communes, SENT reserves stock, DELIVERED creates Sale, RETURNED restores stock without inflating sales', async () => {
+    // 1. Official 69 wilayas & 1541 communes (Loi 26-06 / Décret 26-206)
+    expect(ALGERIA_WILAYAS).toHaveLength(69);
+    expect(ALGERIA_COMMUNES).toHaveLength(1541);
+    expect(getCommunesByWilaya(60)).toHaveLength(8); // Barika
+    expect(getCommunesByWilaya(67)).toHaveLength(21); // Ksar El Boukhari
+    expect(getCommunesByWilaya(68)).toHaveLength(23); // Bou Saâda
+    expect(getCommunesByWilaya(26)).toHaveLength(43); // Médéa
+    for (let code = 1; code <= 69; code++) {
+      expect(getCommunesByWilaya(code).length).toBeGreaterThan(0);
+    }
+
+    const { variants } = await saveProductWithVariants(owner, {
+      name: 'Velvet Dress',
+      code: 'VLV-01',
+      categoryId: 'cat-dresses',
+      categoryName: 'فساتين',
+      purchasePrice: 4000,
+      sellingPrice: 9000,
+      description: '',
+      variants: [{ color: 'Black', colorHex: '#171717', size: 'M', quantity: 10 }],
+    });
+    const v = variants[0];
+    const w60 = ALGERIA_WILAYAS.find((w) => w.code === 60)!;
+    const c60 = getCommunesByWilaya(60)[0];
+
+    // 2. Dispatch order #1 to Wilaya 60 (Barika): stock 10 -> 8, NOT in sales/revenue yet
+    const o1 = await createDeliveryOrder(cashier, {
+      customerName: 'مريم بن عمر',
+      customerPhone: '0551223344',
+      wilayaCode: w60.code,
+      wilayaNameAr: w60.ar,
+      wilayaNameFr: w60.fr,
+      communeId: c60.id,
+      communeNameAr: c60.ar,
+      communeNameFr: c60.fr,
+      deliveryCompany: 'Yalidine',
+      deliveryFee: 700,
+      discountAmount: 1000,
+      items: [{ variantId: v.id, quantity: 2 }],
+    });
+    expect(o1.status).toBe('SENT');
+    expect(o1.subtotal).toBe(18000);
+    expect(o1.productTotal).toBe(17000);
+    expect(o1.totalCod).toBe(17700);
+    expect((await db.productVariants.get(v.id))?.quantity).toBe(8);
+
+    const beforeDelivery = await computeFinancialSummary(todayISO(), todayISO());
+    expect(beforeDelivery.totalRevenue).toBe(0);
+
+    // 3. Mark order #1 DELIVERED -> creates Sale, counts in revenue/profit, NO double stock deduction
+    const { order: delivered, sale } = await markDeliveryDelivered(cashier, o1.id, 'CASH');
+    expect(delivered.status).toBe('DELIVERED');
+    expect(delivered.saleId).toBe(sale.id);
+    expect(sale.total).toBe(17000);
+    expect(sale.costOfGoodsSold).toBe(8000);
+    expect(sale.grossProfit).toBe(9000);
+    expect((await db.productVariants.get(v.id))?.quantity).toBe(8); // Still 8!
+
+    const afterDelivery = await computeFinancialSummary(todayISO(), todayISO());
+    expect(afterDelivery.totalRevenue).toBe(17000);
+    expect(afterDelivery.costOfGoodsSold).toBe(8000);
+    expect(afterDelivery.grossProfit).toBe(9000);
+    expect(afterDelivery.cashReceived).toBe(17000);
+
+    // Delivered order is immutable against delete
+    await expect(deleteDeliveryOrder(owner, o1.id)).rejects.toThrow('DELIVERED_ORDER_IMMUTABLE');
+
+    // 4. Dispatch order #2 then mark RETURNED (روتور) with restock: stock 8 -> 7 -> 8, revenue unchanged
+    const o2 = await createDeliveryOrder(cashier, {
+      customerName: 'سعاد حداد',
+      customerPhone: '0661998877',
+      wilayaCode: 16,
+      wilayaNameAr: 'الجزائر',
+      wilayaNameFr: 'Alger',
+      communeId: getCommunesByWilaya(16)[0].id,
+      communeNameAr: getCommunesByWilaya(16)[0].ar,
+      communeNameFr: getCommunesByWilaya(16)[0].fr,
+      items: [{ variantId: v.id, quantity: 1 }],
+    });
+    expect((await db.productVariants.get(v.id))?.quantity).toBe(7);
+
+    const returned = await markDeliveryReturned(cashier, o2.id, { reason: 'لا يرد على الهاتف', restock: true });
+    expect(returned.status).toBe('RETURNED');
+    expect(returned.restocked).toBe(true);
+    expect((await db.productVariants.get(v.id))?.quantity).toBe(8);
+
+    const afterReturn = await computeFinancialSummary(todayISO(), todayISO());
+    expect(afterReturn.totalRevenue).toBe(17000); // Unchanged! Not subtracted from sales!
+
+    // Double transition rejected
+    await expect(markDeliveryDelivered(cashier, o2.id, 'CASH')).rejects.toThrow('INVALID_ORDER_STATUS');
+
+    // 5. Delete SENT order restores stock (OWNER only)
+    const o3 = await createDeliveryOrder(owner, {
+      customerName: 'Test Cancel',
+      customerPhone: '0770000000',
+      wilayaCode: 31,
+      wilayaNameAr: 'وهران',
+      wilayaNameFr: 'Oran',
+      communeId: getCommunesByWilaya(31)[0].id,
+      communeNameAr: getCommunesByWilaya(31)[0].ar,
+      communeNameFr: getCommunesByWilaya(31)[0].fr,
+      items: [{ variantId: v.id, quantity: 2 }],
+    });
+    expect((await db.productVariants.get(v.id))?.quantity).toBe(6);
+    await expect(deleteDeliveryOrder(cashier, o3.id)).rejects.toThrow('UNAUTHORIZED');
+    await deleteDeliveryOrder(owner, o3.id);
+    expect(await db.deliveryOrders.get(o3.id)).toBeUndefined();
+    expect((await db.productVariants.get(v.id))?.quantity).toBe(8);
   });
 });

@@ -8,6 +8,7 @@ import { AuthPage } from '@/pages/AuthPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { PosPage } from '@/pages/PosPage';
 import { ProductsPage } from '@/pages/ProductsPage';
+import { DeliveryOrdersPage } from '@/pages/DeliveryOrdersPage';
 import { SalesHistoryPage } from '@/pages/SalesHistoryPage';
 import { CustomersPage } from '@/pages/CustomersPage';
 import { SuppliersPage } from '@/pages/SuppliersPage';
@@ -38,6 +39,8 @@ const AppRouter: React.FC = () => {
         return <PosPage />;
       case 'products':
         return <ProductsPage />;
+      case 'deliveries':
+        return <DeliveryOrdersPage />;
       case 'sales':
         return <SalesHistoryPage />;
       case 'customers':

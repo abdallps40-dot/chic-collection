@@ -3,6 +3,7 @@ import type {
   AuditLog,
   Category,
   Customer,
+  DeliveryOrder,
   Employee,
   Expense,
   Payment,
@@ -22,6 +23,29 @@ import type {
   UserAccount,
 } from '@/types';
 
+const V1_STORES = {
+  users: 'id, email, role, active, syncStatus',
+  employees: 'id, email, role, active, syncStatus, authUid',
+  products: 'id, name, code, barcode, categoryId, supplierId, active, syncStatus, updatedAt',
+  productVariants: 'id, productId, sku, barcode, size, color, quantity, active, syncStatus',
+  categories: 'id, nameAr, nameFr, sortOrder, syncStatus',
+  suppliers: 'id, name, phone, totalDebt, syncStatus',
+  purchases: 'id, purchaseNumber, supplierId, status, createdAt, syncStatus',
+  purchaseItems: 'id, purchaseId, productId, variantId, syncStatus',
+  sales: 'id, invoiceNumber, customerId, employeeId, status, createdAt, syncStatus, madeOffline',
+  saleItems: 'id, saleId, productId, variantId, createdAt, syncStatus',
+  payments: 'id, transactionType, relatedId, customerId, supplierId, employeeId, date, createdAt, syncStatus',
+  customers: 'id, name, phone, totalDebt, syncStatus',
+  expenses: 'id, category, date, employeeId, createdAt, syncStatus, isReversal',
+  stockMovements: 'id, productId, variantId, type, relatedId, createdAt, syncStatus',
+  returns: 'id, returnNumber, saleId, customerId, createdAt, syncStatus',
+  auditLogs: 'id, employeeId, action, entityType, relatedId, createdAt, syncStatus',
+  settings: 'id, syncStatus',
+  syncQueue: 'id, collection, docId, status, createdAt, deviceId',
+  syncMeta: 'id',
+  syncConflicts: 'id, collection, docId, resolved, detectedAt',
+};
+
 export class ChicCollectionDB extends Dexie {
   users!: Table<UserAccount, string>;
   employees!: Table<Employee, string>;
@@ -35,6 +59,7 @@ export class ChicCollectionDB extends Dexie {
   saleItems!: Table<SaleItem, string>;
   payments!: Table<Payment, string>;
   customers!: Table<Customer, string>;
+  deliveryOrders!: Table<DeliveryOrder, string>;
   expenses!: Table<Expense, string>;
   stockMovements!: Table<StockMovement, string>;
   returns!: Table<SaleReturn, string>;
@@ -46,27 +71,10 @@ export class ChicCollectionDB extends Dexie {
 
   constructor() {
     super('ChicCollectionDB');
-    this.version(1).stores({
-      users: 'id, email, role, active, syncStatus',
-      employees: 'id, email, role, active, syncStatus, authUid',
-      products: 'id, name, code, barcode, categoryId, supplierId, active, syncStatus, updatedAt',
-      productVariants: 'id, productId, sku, barcode, size, color, quantity, active, syncStatus',
-      categories: 'id, nameAr, nameFr, sortOrder, syncStatus',
-      suppliers: 'id, name, phone, totalDebt, syncStatus',
-      purchases: 'id, purchaseNumber, supplierId, status, createdAt, syncStatus',
-      purchaseItems: 'id, purchaseId, productId, variantId, syncStatus',
-      sales: 'id, invoiceNumber, customerId, employeeId, status, createdAt, syncStatus, madeOffline',
-      saleItems: 'id, saleId, productId, variantId, createdAt, syncStatus',
-      payments: 'id, transactionType, relatedId, customerId, supplierId, employeeId, date, createdAt, syncStatus',
-      customers: 'id, name, phone, totalDebt, syncStatus',
-      expenses: 'id, category, date, employeeId, createdAt, syncStatus, isReversal',
-      stockMovements: 'id, productId, variantId, type, relatedId, createdAt, syncStatus',
-      returns: 'id, returnNumber, saleId, customerId, createdAt, syncStatus',
-      auditLogs: 'id, employeeId, action, entityType, relatedId, createdAt, syncStatus',
-      settings: 'id, syncStatus',
-      syncQueue: 'id, collection, docId, status, createdAt, deviceId',
-      syncMeta: 'id',
-      syncConflicts: 'id, collection, docId, resolved, detectedAt',
+    this.version(1).stores(V1_STORES);
+    this.version(2).stores({
+      ...V1_STORES,
+      deliveryOrders: 'id, orderNumber, status, wilayaCode, communeId, customerPhone, saleId, employeeId, createdAt, syncStatus',
     });
   }
 }
@@ -86,6 +94,7 @@ export const DOMAIN_TABLES = [
   'saleItems',
   'payments',
   'customers',
+  'deliveryOrders',
   'expenses',
   'stockMovements',
   'returns',

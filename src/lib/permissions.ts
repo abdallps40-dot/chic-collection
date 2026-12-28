@@ -91,6 +91,7 @@ export function canAccessPage(role: UserRole | undefined | null, page: PageId): 
     case 'dashboard':
     case 'pos':
     case 'products':
+    case 'deliveries':
     case 'sales':
     case 'customers':
       return true;
